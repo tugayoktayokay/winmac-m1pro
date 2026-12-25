@@ -426,7 +426,11 @@ pub(crate) fn uniform_strict() -> bool {
 pub(crate) fn native_atomics() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("WINMAC_NATIVE_ATOMICS").ok().as_deref(), false) && crate::metal::on();
+        #[cfg(any(windows, target_os = "macos"))]
+        let metal_on = crate::metal::on();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let metal_on = false;
+        let on = setting(std::env::var("WINMAC_NATIVE_ATOMICS").ok().as_deref(), false) && metal_on;
         if on {
             tracing::info!("WINMAC_NATIVE_ATOMICS=1: 64-bit image maxima and minima are Metal's own atomics, not locks");
         }

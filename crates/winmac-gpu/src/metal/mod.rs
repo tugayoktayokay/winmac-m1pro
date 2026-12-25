@@ -992,8 +992,8 @@ pub(crate) fn watch_hitches(dump: fn()) {
     });
 }
 
-#[cfg(windows)]
-fn hitch_ms() -> u64 {
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn hitch_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| std::env::var("WINMAC_METAL_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
@@ -1163,6 +1163,7 @@ impl Metal {
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now).unwrap_or(false));
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
+            crate::perf::note_frame(took);
             p.worst_ns = p.worst_ns.max(took);
             if crate::frame_budget::enabled() {
                 p.budget.intervals.push(took);
@@ -1224,6 +1225,8 @@ impl Metal {
             let (physical, physical_bytes) = crate::alias::metal_physical_live();
             let (shadows, shadow_bytes, shadow_data) = crate::descriptor::metal::shadow_typed_live();
             let (unmap_waits, unmap_wait_ms) = memory::take_unmap_waits();
+            let present_ms = p.cpu_ns as f64 / 1e6 / frames;
+            crate::perf::note_stage(crate::perf::Stage { gpu_ms, upload_ms, present_ms, wrapped_mib: bytes >> 20, physical_mib: physical_bytes >> 20, made: crate::pipeline::metal::made(), waiting: args.pipes_left });
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             crate::descriptor::metal::shadow_log(frames);

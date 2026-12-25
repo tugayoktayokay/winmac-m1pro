@@ -180,6 +180,8 @@ pub mod mips;
 pub mod live;
 pub mod advisor;
 pub mod overlay;
+/// F9 performance panel: frame times, the graph and the hitches; VODKA's panel, ported.
+pub mod perf;
 
 /// mac, diagnostics (`WINMAC_METAL_HITCH_STACKS`): has `dump` called while
 /// a frame is overdue on the native Metal backend (`metal::watch_hitches`).

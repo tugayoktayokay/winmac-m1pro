@@ -1748,7 +1748,11 @@ pub(crate) fn view_ranges([tag, i, generation]: [u32; 3]) -> Option<([(u64, u64)
     // A buffer view's own bytes of its buffer (`whole`), as its description says; a texture's, all of it.
     let part = |whole: (u64, u64), buffer: bool, desc: Option<&[u32; 10]>, unordered: bool| -> (u64, u64) {
         let Some(d) = desc.filter(|_| buffer) else { return whole };
+        #[cfg(windows)]
         let (offset, size) = metal::buffer_range(d, unordered, whole.1 - whole.0);
+        // Where the Metal host is not built (a test run of another system), the view spans its whole buffer.
+        #[cfg(not(windows))]
+        let (offset, size) = (0, whole.1 - whole.0);
         let start = whole.0.saturating_add(offset).min(whole.1);
         (start, start.saturating_add(size.max(1)).min(whole.1).max(start + 1))
     };

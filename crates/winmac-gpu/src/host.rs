@@ -6735,6 +6735,7 @@ impl Host {
         let size = crate::composite::output_size_for_target(native, target);
         let use_pass = overlay.is_some() || (size != native && can_sample);
         let (width, height) = if use_pass { size } else { native };
+        crate::perf::note_sizes(native, (width, height));
         let format = if use_pass { crate::composite::result_format(picture_format) } else { picture_format };
         // The blend pass and the texture it writes, made on first use.
         let mut blended = None;
