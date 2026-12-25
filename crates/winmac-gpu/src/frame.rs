@@ -10,7 +10,9 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
+mod framepace;
+
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,6 +22,8 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event: a blocking wait for it paces each present.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -169,6 +173,9 @@ pub(crate) fn advance_for_test() {
     FRAME.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The flips' pacer (`WINMAC_FRAME_PACING=1`).
+static PACER: LazyLock<Mutex<framepace::Pacer>> = LazyLock::new(Mutex::default);
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -222,7 +229,16 @@ pub(crate) extern "system" fn wait(
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (tick, wait) = next_tick(kind, limit);
+    let (tick, mut wait) = next_tick(kind, limit);
+    // A frame that is ready early waits for its even interval, never past
+    // the title's time-out. Polls, and a flip another thread paces, do not.
+    let interval = clock().as_ref().map_or(SIXTIETH, |c| c.interval);
+    let mut pacer = (kind == FLIP && wait <= limit && limit >= interval && framepace::enabled())
+        .then(|| PACER.try_lock().ok())
+        .flatten();
+    if let Some(hold) = pacer.as_mut().and_then(|p| p.arrived(Instant::now(), interval.as_micros() as u32)) {
+        wait = wait.max(hold.min(limit));
+    }
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -230,6 +246,10 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(wait);
         S_OK
     };
+    if let Some(pacer) = &mut pacer {
+        pacer.released(Instant::now());
+    }
+    drop(pacer);
     #[cfg(feature = "diagnostics")]
     {
         WAITS[0].fetch_add(1, Ordering::Relaxed);

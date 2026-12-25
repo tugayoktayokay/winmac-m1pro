@@ -28,6 +28,9 @@ Included third-party material
   patches in tools/macos/patches apply to CodeWeavers' CrossOver Wine source
   and share its licence.
 
+- crates/winmac-gpu/src/frame/framepace.rs: the adaptive frame pacer of VODKA
+  (GPL-3.0-or-later), by its contributors, after @MiB119; changed here.
+
 Fetched at setup, not included
 ------------------------------
 - tools/macos/fetch-arm64-loader.sh downloads the signed native ARM64 Wine
