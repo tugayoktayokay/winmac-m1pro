@@ -750,7 +750,6 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     unsafe { winmac_hle::settings::applying(settings as *mut u8) };
     // SAFETY: as above; before the quality switches, so that one of those still wins.
     unsafe { crate::low_preset::write(settings as *mut u8) };
-    write_title_fields(settings);
     // SAFETY: original function with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
@@ -778,9 +777,6 @@ pub fn title_settings(base: usize) {
         ("frame_settings_mgr_needs_update", &m.needs_update, settings_asked as *const () as usize, &SETTINGS_ASK),
     ];
     crate::low_preset::init();
-    let fields = title_fields(|switch| std::env::var(switch).ok());
-    let names: Vec<&str> = fields.iter().map(|f| f.switch).collect();
-    let _ = TITLE_FIELDS.set(fields);
     if group_matches(base, &group) && place_group(base, &group) {
         winmac_hle::settings::hook_manager(m.current_at, m.pending_flag_at);
         tracing::debug!("hook: title frame settings manager detoured (motion blur)");
