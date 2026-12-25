@@ -11,6 +11,7 @@ mod first_person_fov;
 mod discovery;
 #[cfg(windows)]
 mod hooks;
+mod low_preset;
 mod inspect;
 mod mods;
 // The title's mip streaming replaced whole (`WINMAC_MIPS_ON_CARD`).
