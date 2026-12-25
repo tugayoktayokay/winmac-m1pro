@@ -20,8 +20,6 @@ pub(crate) mod pages;
 pub(crate) mod poolheap;
 #[cfg(windows)]
 pub(crate) mod queue;
-#[cfg(windows)]
-pub(crate) mod quick;
 // `WINMAC_METAL_RT`: Metal acceleration structures beside the console's.
 #[cfg(windows)]
 pub(crate) mod rt;
@@ -32,8 +30,6 @@ pub(crate) mod texture;
 // `WINMAC_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
 #[cfg(windows)]
 pub(crate) mod wire_overlay;
-#[cfg(all(test, windows, winmac_dxc_metal))]
-mod frame_cost;
 // `WINMAC_RAIN_LAYER`: falling rain goes over the picture after the upscale.
 #[cfg(windows)]
 pub(crate) mod rain_layer;

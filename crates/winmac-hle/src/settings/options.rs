@@ -21,9 +21,6 @@ pub enum Target {
     /// Frame interpolation's motion vectors mended (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameGenerationClean,
-    /// Frame generation multiplier (`winmac_gpu::live`):
-    /// 2 (2x MetalFX/projected), 3 (3x projected), 4 (4x projected).
-    FrameGenerationMultiplier,
     /// How the title's output is scaled to the window (`winmac_gpu::live`):
     /// 0 nearest, 1 linear, 2 MetalFX spatial.
     PresentFilter,
@@ -33,6 +30,8 @@ pub enum Target {
     /// The title's own frame-rate limit (its settings block, `video.frameRateLimit`): frames a second,
     /// from which the title makes its frame interval and its game clock's least step.
     FrameRate,
+    /// How far world detail is drawn, as a part of the title's own distance (`crate::population::ask_detail`).
+    DetailDistance,
     /// First-person camera view (`crate::firstperson`): 0 off, 1 on (also toggled with F7).
     FirstPerson,
     /// First-person horizontal FOV in degrees (70..=120, 0 = title default).
@@ -187,15 +186,6 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
     },
     Setting {
-        key: "frame_generation_multiplier",
-        page: Page::Picture,
-        label: "FG multiplier",
-        about: "How many frames are shown per rendered frame: 2x (MetalFX or projected), 3x, or 4x (custom projected compute shader).",
-        target: Target::FrameGenerationMultiplier,
-        choices: &[c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)],
-        when: When::Now,
-    },
-    Setting {
         key: "present_filter",
         page: Page::Picture,
         label: "Window scaling",
@@ -222,6 +212,18 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[
             c("20", 20.0), c("25", 25.0), c("30", 30.0), c("35", 35.0), c("40", 40.0), c("45", 45.0),
             c("50", 50.0), c("55", 55.0), c("60", 60.0), c("72", 72.0), c("90", 90.0), c("120", 120.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "detail_distance",
+        page: Page::Picture,
+        label: "Object detail distance",
+        about: "How far away buildings, trees and objects keep their detail, against the title's own distance (1). Lower shows them later and saves GPU time and memory; higher costs both.",
+        target: Target::DetailDistance,
+        choices: &[
+            c("0.5", 0.5), c("0.6", 0.6), c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9), c("1", 1.0), c("1.25", 1.25),
+            c("1.5", 1.5),
         ],
         when: When::Now,
     },

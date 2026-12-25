@@ -117,10 +117,6 @@ fn describe(&(w, h, f): &Kind) -> String {
         16 => " (R32G32_FLOAT)",
         36 => " (R16G16_UINT)",
         41 => " (R32_FLOAT)",
-        61 => " (R8_UNORM)",
-        50 => " (R8G8_UINT)",
-        62 => " (R8_UINT)",
-        57 => " (R16_UINT)",
         _ => "",
     };
     format!("{w}x{h} f{f}{name}")
@@ -1098,34 +1094,6 @@ mod tests {
         let (subs, total) = footprints(64, 64, 8, 3);
         let mut tiled = vec![0xcdu8; layout.size as usize];
         assert!(matches!(tile_all(&layout, 3, &subs, &vec![0; total], &mut tiled), Err((Error::Unsupported, 0, 0))));
-        assert!(tiled.iter().all(|&b| b == 0xcd));
-    }
-
-    /// The water's single-mip XOR shape is refused before any title bytes
-    /// are changed while its pipe and bank addressing is unconfigured.
-    #[test]
-    fn the_unconfigured_water_xor_shape_is_refused_before_writing() {
-        let texture = Texture::new(&TextureDesc {
-            dimension: Dimension::Tex2d,
-            width: 256,
-            height: 256,
-            depth_or_array: 1,
-            mips: 1,
-            format: 41,
-            samples: 1,
-            swizzle: Swizzle::SW_64KB_R_X,
-        })
-        .unwrap();
-        let layout = texture.planes[0].layout.clone();
-        assert_eq!(layout.mips.len(), 1);
-        assert_eq!(layout.size, 256 * 256 * 4);
-        assert!(!layout.addressable());
-        let (subs, total) = footprints(256, 256, 4, 1);
-        let mut tiled = vec![0xcdu8; layout.size as usize];
-        assert!(matches!(
-            tile_all(&layout, 1, &subs, &vec![0; total], &mut tiled),
-            Err((Error::Unsupported, 0, 0))
-        ));
         assert!(tiled.iter().all(|&b| b == 0xcd));
     }
 

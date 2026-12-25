@@ -404,24 +404,6 @@ fn read(address: u64, bytes: u8) -> Option<u64> {
     crate::host::read_into(address as *const u8, &mut b[..usize::from(bytes)]).then(|| u64::from_le_bytes(b))
 }
 
-/// Held from taking the slot entries and page-table words the GPU writes until the submission that writes them is
-/// queued. Two threads can be at it (an `ExecuteCommandLists`, whose uploads are outside the queues' lock, and a pump of
-/// one that polls a fence): what is taken later, and the draws that read it, must run later, or a slot is left with an
-/// entry it had before. Taken last: nothing done under it takes `BUILDING` or the queues' lock.
-static PATCHES: Mutex<()> = Mutex::new(());
-
-/// Tests: a submission's hold of [`PATCHES`], for one that takes them and submits itself, not through the worker's queue:
-/// what is in that queue is submitted before.
-#[cfg(test)]
-pub(crate) fn taking_patches() -> std::sync::MutexGuard<'static, ()> {
-    let taking = PATCHES.lock().unwrap_or_else(|e| e.into_inner());
-    flush_submits();
-    taking
-}
-
-/// The same for the mip handles' work ([`upload_viewed`]), whose slots are written again under `BUILDING`.
-static MIP_WORK: Mutex<()> = Mutex::new(());
-
 fn enqueue_submit(mut job: SubmitJob) {
     workers();
     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -523,7 +505,7 @@ fn pump(s: &mut State) -> u32 {
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
-        let _building = super::memory::BUILDING.read();
+        let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
         // `WINMAC_METAL_PUMP_WRAP_CACHE`; dropped before `_building`.
         let _wrap_cache = super::memory::pump_wrap_cache().then(super::memory::WrapCacheGuard::enter);
         for (segment, need_barrier) in items {
@@ -598,8 +580,6 @@ fn pump(s: &mut State) -> u32 {
         // Drain any GPU-ordered page-table or deferred-forget descriptor patches
         // queued after `upload_viewed()` (or before a held segment became ready)
         // directly onto the front of this batch while holding `BUILDING.read()`.
-        // Those another thread has taken are queued before this batch is.
-        let _patches = PATCHES.lock().unwrap_or_else(|e| e.into_inner());
         let want_pages = super::pages::has_pending_gpu_patches();
         let want_late = !crate::descriptor::metal::late_entries() && crate::descriptor::metal::has_late();
         if want_pages || want_late {
@@ -878,11 +858,16 @@ fn upload_viewed() {
     };
     // `WINMAC_MIPS_ON_CARD`: the mip handles' uploads, card copies and exchanges, in the order queued; the
     // slots an exchange writes again take their entries late, below.
-    let _mips = crate::mips::on().then(|| MIP_WORK.lock().unwrap_or_else(|e| e.into_inner()));
     if crate::mips::on() {
         staging.extend(super::mipcard::drain(&mut uploads));
     }
-    queue_uploads(uploads, staging);
+    // `WINMAC_METAL_LATE_ENTRIES` and deferred-forget descriptor patches: after the uploads, the entries
+    // of slots that waited for them, followed by any GPU-ordered page-table patches.
+    let late_staging = crate::descriptor::metal::take_late(&mut uploads);
+    let page_staging = super::pages::take_gpu_patches(&mut uploads);
+    let coalesce_hint = late_staging.is_some() || page_staging.is_some() || crate::descriptor::metal::late_entries();
+    staging.extend(late_staging);
+    staging.extend(page_staging);
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
     UPLOAD_ALL_NS.fetch_add(elapsed, Ordering::Relaxed);
@@ -894,20 +879,10 @@ fn upload_viewed() {
             UPLOAD_UNTRIED_CALLS.fetch_add(1, Ordering::Relaxed);
         }
     }
-}
-
-/// Queues the uploads in `uploads`, then `WINMAC_METAL_LATE_ENTRIES` and deferred-forget descriptor patches: the entries
-/// of slots that waited for them, followed by any GPU-ordered page-table patches.
-pub(crate) fn queue_uploads(mut uploads: super::Stream, mut staging: Vec<super::texture::Staging>) {
-    let _patches = PATCHES.lock().unwrap_or_else(|e| e.into_inner());
-    let late_staging = crate::descriptor::metal::take_late(&mut uploads);
-    let page_staging = super::pages::take_gpu_patches(&mut uploads);
-    let coalesce_hint = late_staging.is_some() || page_staging.is_some() || crate::descriptor::metal::late_entries();
-    staging.extend(late_staging);
-    staging.extend(page_staging);
-    if !uploads.is_empty() {
-        enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, coalesce_hint });
+    if uploads.is_empty() {
+        return;
     }
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, coalesce_hint });
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was
@@ -986,6 +961,7 @@ fn workers() {
         let _ = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
             let wider = std::env::var("WINMAC_PACKET_WINDOW").as_deref() == Ok("1");
             let Some(m) = super::metal() else { return };
+            super::bridge::promote_frame_thread("submit");
             let mut scratch = Vec::new();
             loop {
                 let job = {
@@ -1171,6 +1147,7 @@ fn workers() {
         });
         let _ = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            super::bridge::promote_frame_thread("completion");
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());

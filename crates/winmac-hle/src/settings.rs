@@ -82,10 +82,10 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
-        Target::FrameGenerationMultiplier => env("WINMAC_FG_MULTIPLIER")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
         Target::FrameRate => env("WINMAC_FRAME_RATE")?,
+        Target::DetailDistance => crate::population::draw_scale().unwrap_or(1.0).to_string(),
         Target::FirstPerson => env("WINMAC_FIRST_PERSON")?,
         Target::FirstPersonFov => env("WINMAC_FIRST_PERSON_FOV")?,
         Target::ScreenEffect(e) => env(screen_effect_env(e))?,
@@ -182,17 +182,15 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => UPSCALER.store(number.unwrap_or(AS_ENVIRONMENT), Ordering::Relaxed),
         Target::FrameGeneration => live::ask(Live::FrameGeneration, number),
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
-        Target::FrameGenerationMultiplier => live::ask(Live::FrameGenerationMultiplier, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
         Target::FrameRate => {
-            // A rate picked in the menu holds everywhere, the launcher's from the first drawn world on.
-            FRAME_RATE_PICKED.store(number.is_some(), Ordering::Release);
-            let fps = number.or_else(|| {
-                rate_before_world(frame_rate_env(), start_rate_env(), WORLD_FRAMES.load(Ordering::Acquire) >= WORLD_SEEN)
-            });
-            give_frame_rate(fps.filter(|f| (10..=240).contains(f)));
+            let fps = number.or_else(frame_rate_env).filter(|f| (10..=240).contains(f));
+            FRAME_RATE.store(fps.unwrap_or(0), Ordering::Release);
+            TITLE_DIRTY.store(true, Ordering::Release);
+            winmac_gpu::frame::set_cap(fps);
         }
+        Target::DetailDistance => crate::population::ask_detail(value.map(|v| v as f32)),
         Target::FirstPerson => {
             let on = match number {
                 Some(v) => v != 0,
@@ -277,12 +275,6 @@ fn ours_status(target: Target) -> String {
             Some(_) => "Off: the title's motion vectors as they are, and a fixed camera.".to_owned(),
             None => String::new(),
         },
-        Target::FrameGenerationMultiplier => match live::state(Live::FrameGenerationMultiplier) {
-            Some((m @ 3..=4, true)) => format!("{m}x (projected compute interpolation)."),
-            Some((_, true)) => "2x.".to_owned(),
-            Some((_, false)) => "Unavailable on this Mac.".to_owned(),
-            None => String::new(),
-        },
         Target::PresentFilter => match live::state(Live::PresentFilter) {
             Some((0, _)) => "Nearest texel.".to_owned(),
             Some((1, _)) => "Linear.".to_owned(),
@@ -295,6 +287,7 @@ fn ours_status(target: Target) -> String {
             (fps, 0) => format!("{fps} frames a second (given to the title at its next settings check)."),
             (fps, own) => format!("{fps} frames a second (the title's own: {own})."),
         },
+        Target::DetailDistance => "A part of the title's own distance; changes at once.".to_owned(),
         Target::FirstPerson => if crate::firstperson::on() {
             "On (press F7 to toggle).".to_owned()
         } else {
@@ -499,16 +492,6 @@ pub fn load(path: PathBuf, drawn: bool) {
 mod persist_tests {
     use super::*;
 
-    #[test]
-    fn the_start_rate_ends_with_the_first_world_and_never_lowers_the_limit() {
-        assert_eq!(rate_before_world(Some(20), Some(30), false), Some(30));
-        assert_eq!(rate_before_world(Some(20), Some(30), true), Some(20));
-        assert_eq!(rate_before_world(Some(40), Some(30), false), Some(40));
-        assert_eq!(rate_before_world(Some(20), None, false), Some(20));
-        assert_eq!(rate_before_world(None, Some(30), false), None);
-        assert_eq!(rate_before_world(Some(20), Some(999), false), Some(20));
-    }
-
     fn temp_settings_path(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("winmac-settings-test-{}-{tag}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -640,42 +623,6 @@ const FRAME_RATE_AT: usize = 0x660;
 /// `WINMAC_FRAME_RATE`: a whole number of frames a second.
 fn frame_rate_env() -> Option<u32> {
     std::env::var("WINMAC_FRAME_RATE").ok().and_then(|v| v.trim().parse::<u32>().ok())
-}
-
-/// `WINMAC_FRAME_RATE_START`: the limit for the logos, films and menus before the first drawn world. Frame
-/// generation makes nothing there, so a low limit meant for the world makes them stutter, and they cost little.
-fn start_rate_env() -> Option<u32> {
-    std::env::var("WINMAC_FRAME_RATE_START").ok().and_then(|v| v.trim().parse::<u32>().ok())
-}
-
-/// The launcher's limit now: `start` until a world is drawn, where it is the higher of the two.
-fn rate_before_world(limit: Option<u32>, start: Option<u32>, world: bool) -> Option<u32> {
-    match (limit, start) {
-        (Some(limit), Some(start)) if !world && start > limit && start <= 240 => Some(start),
-        _ => limit,
-    }
-}
-
-fn give_frame_rate(fps: Option<u32>) {
-    FRAME_RATE.store(fps.unwrap_or(0), Ordering::Release);
-    TITLE_DIRTY.store(true, Ordering::Release);
-    winmac_gpu::frame::set_cap(fps);
-}
-
-/// Upscaled frames that count as a drawn world.
-const WORLD_SEEN: u32 = 10;
-static WORLD_FRAMES: AtomicU32 = AtomicU32::new(0);
-static FRAME_RATE_PICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The title upscales a frame, which it does for the world only: after a few, its own limit replaces the start's.
-pub fn world_frame() {
-    if WORLD_FRAMES.load(Ordering::Relaxed) >= WORLD_SEEN || WORLD_FRAMES.fetch_add(1, Ordering::AcqRel) + 1 != WORLD_SEEN {
-        return;
-    }
-    let (limit, start) = (frame_rate_env(), start_rate_env());
-    if rate_before_world(limit, start, false) != limit && !FRAME_RATE_PICKED.load(Ordering::Acquire) {
-        give_frame_rate(limit.filter(|f| (10..=240).contains(f)));
-    }
 }
 
 /// Writes the frame-rate limit into the title's settings block, or puts the title's own back.

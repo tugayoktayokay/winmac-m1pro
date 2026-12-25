@@ -1804,19 +1804,7 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     let [plane] = &t.planes[..] else {
         return None;
     };
-    let mut layout = plane.layout.clone();
     let size = usize::try_from(t.size).ok()?;
-    // The ocean's height map (R32_FLOAT, 256x256, SW_64KB_R_X) and the
-    // river/pool water's R8_UNORM target at a 64 KiB boundary are addressed
-    // with the console's pipes and packers.
-    const R32_FLOAT: u32 = 41;
-    const R8_UNORM: u32 = 61;
-    if matches!(r.desc.format, R32_FLOAT | R8_UNORM) && (r.data() as usize).is_multiple_of(65536) {
-        layout.configure_render_xor(match crate::console::current() {
-            crate::console::Console::SeriesS => texture::RenderPipeConfig::Pipes8Packers4,
-            crate::console::Console::SeriesX => texture::RenderPipeConfig::Pipes32Packers8,
-        });
-    }
     let room = match r.backing {
         Backing::Committed(ref memory) => Some(memory.layout.size()),
         // SAFETY: a placed resource holds its heap.
@@ -1830,7 +1818,7 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     if plane.layout.size > t.size || room.is_some_and(|room| size > room) {
         return None;
     }
-    Some((layout, r.data() as usize, size))
+    Some((plane.layout.clone(), r.data() as usize, size))
 }
 
 /// mac (`WINMAC_DEPTH_TOUCH_LOG`, `crate::depth_touch`): dimension, width,
@@ -3303,11 +3291,6 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 /// `format`, console layout `layout` (1 linear), one mip.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
-    test_texture_with_flags(width, height, format, layout, 0)
-}
-
-#[cfg(all(test, windows))]
-pub(crate) fn test_texture_with_flags(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3326,7 +3309,7 @@ pub(crate) fn test_texture_with_flags(width: u64, height: u32, format: u32, layo
         sample_count: 1,
         sample_quality: 0,
         layout,
-        flags,
+        flags: 0,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(
@@ -3808,18 +3791,6 @@ mod tests {
         assert_eq!(memory_key(0x7059_0e0000, &written), memory_key(0x7059_0e0000, &ResourceDesc { flags: 1, ..view }));
         let explicit = |d: ResourceDesc| ResourceDesc { layout: 0x105, ..d };
         assert_eq!(memory_key(0x7059_0e0000, &explicit(written)), memory_key(0x7059_0e0000, &explicit(view)));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn water_xor_copyback_layout_is_configured_at_64k_boundary() {
-        let image = test_texture(256, 256, 41, 0x11b);
-        let (layout, at, size) = title_texture(image).expect("one plane inside its memory");
-        assert_eq!(size, 256 * 256 * 4);
-        assert_eq!(at & 0xffff, 0);
-        assert!(layout.addressable());
-        assert_eq!(layout.desc.swizzle, texture::Swizzle::SW_64KB_R_X);
-        assert_eq!(slot::<Release>(image, 0x10)(image), 0);
     }
 
     /// Castable formats: every format of the same element but typeless,

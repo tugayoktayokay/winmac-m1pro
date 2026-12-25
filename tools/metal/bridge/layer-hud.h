@@ -96,9 +96,6 @@ static NSString *const PRESENT_SOURCE = @
     "#ifndef WINMAC_OUT_COLOUR\n"
     "#define out_colour(c) (c)\n"
     "#endif\n"
-    "#ifndef MADE\n" // the made picture at a pixel; the edge filter's own scaling with present-edge.h's EDGE_GUARDS
-    "#define MADE(t, uv) (linear ? t.sample(bilinear, uv).rgb : t.sample(point, uv).rgb)\n"
-    "#endif\n"
     "struct V { float4 position [[position]]; float2 uv; };\n"
     "vertex V present_vertex(uint id [[vertex_id]]) {\n"
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
@@ -184,7 +181,7 @@ static NSString *const PRESENT_SOURCE = @
     "    constant uint &linear [[buffer(0)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = MADE(mid, v.uv);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
     "    return float4(guard_color(m, a, b), 1);\n"
@@ -194,7 +191,7 @@ static NSString *const PRESENT_SOURCE = @
     "    texture2d<float> ui [[texture(3)]], constant uint &linear [[buffer(0)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = MADE(mid, v.uv);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
     "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
     "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
@@ -207,7 +204,7 @@ static NSString *const PRESENT_SOURCE = @
     "    constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = MADE(mid, v.uv);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
     "    return float4(edge_guard_color(guard_color(m, a, b), b, v.uv, prev, curr, motion, depth, params), 1);\n"
@@ -218,7 +215,7 @@ static NSString *const PRESENT_SOURCE = @
     "    texture2d<float> ui [[texture(5)]], constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = MADE(mid, v.uv);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
     "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
     "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
@@ -270,7 +267,7 @@ static NSString *const PRESENT_SOURCE = @
     "    constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = MADE(mid, v.uv);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
     "    float3 c = moved_guard_color(m, a, b, v.uv, prev, curr, motion, params);\n"
@@ -282,7 +279,7 @@ static NSString *const PRESENT_SOURCE = @
     "    texture2d<float> ui [[texture(5)]], constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = MADE(mid, v.uv);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
     "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
     "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
@@ -505,8 +502,6 @@ static void fit_fps_hud(struct fps_hud_uniform *hud, float width, float height, 
     hud->inv_target[1] = fmaxf(minimum, 0.5f * sy) / view_h;
 }
 
-#include "silvex-hud.h"
-
 // macOS thermal pressure level (0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping;
 // from heavy on macOS lowers GPU clocks). Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 static const char *hud_thermal_name(int level)
@@ -692,8 +687,6 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
         bar_frac = all ? (float)((double)done_s / (double)all) : 1.0f;
     }
 
-    if (silvex_hud) { silvex_fill_hud(hud, disp_fps, disp_shown, disp_cpu, compiling ? pipes_left : 0); return; }
-
     memset(hud, 0, sizeof(*hud));
     const char *rows[4] = { row0, row1, row2, row3 };
     uint32_t lens[4] = { 0, 0, 0, 0 };
@@ -837,9 +830,6 @@ static id<MTLRenderPipelineState> make_present_pipeline(int pq)
     d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
     d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
     fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-    id<MTLRenderPipelineState> own = silvex_hud_on() && !hdr ? silvex_hud_pipeline(d) : nil;
-    if (own) { fps_hud_pipeline = own; silvex_hud = 1; }
-    d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
     // The layer's own panels (entry 18): the counter's rectangle, a texture's texels in it.
     d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
     d.colorAttachments[0].blendingEnabled = NO;

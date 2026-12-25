@@ -1198,7 +1198,7 @@ impl MetalHeap {
             let mut cache_insert = None;
             let mut forgot_before = 0;
             {
-                let _building = crate::metal::memory::BUILDING.read();
+                let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
                 let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
                 let sid = (idx as usize >> 8) & (SLOT_LOCKS - 1);
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
@@ -1238,7 +1238,7 @@ impl MetalHeap {
         let BatchScratch { drops, noted, live: stripe_live, keys: batch_keys, pins, inserts: cache_inserts } = &mut batch;
         {
             let t = SyncTimer::start(5);
-            let _building = crate::metal::memory::BUILDING.read();
+            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
             drop(t);
             let mut pos = 0usize;
@@ -1951,7 +1951,7 @@ impl MetalHeap {
         let cache = view_cache_on();
         let frame = if cache { crate::frame::current() } else { 0 };
         let drop_item = {
-            let _building = crate::metal::memory::BUILDING.read();
+            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let mut stripe = self.slot_locks[(index as usize >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
             // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
             // SAFETY: the caller passes a descriptor slot in title memory.
@@ -2411,7 +2411,7 @@ pub(crate) fn remake_mip_batch(
     let mut displaced = Vec::with_capacity(slots.len());
     let mut cache = Vec::new();
     if !grouped.is_empty() {
-        let _building = crate::metal::memory::BUILDING.read();
+        let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
         for ((heap_key, stripe_idx), items) in grouped {
             if let Some(Some(heap)) = heaps.get(&heap_key) {
                 remade += heap.remake_stripe_batch(
@@ -5995,13 +5995,11 @@ mod tests {
         h.set(6, entry(40), false, None);
         assert_eq!(read(6), entry(40), "other slots are written at once");
         let mut stream = crate::metal::Stream::default();
-        let taking = crate::metal::queue::taking_patches();
         if let Some(staging) = take_late(&mut stream) {
             let serial = m.submit(&mut stream).expect("submitted");
             assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
             drop(staging);
         }
-        drop(taking);
         // Another test's submission may have taken them: it writes them too.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while (read(5) != entry(30) || late()) && std::time::Instant::now() < until {
@@ -6011,44 +6009,6 @@ mod tests {
         assert!(!late(), "and the slot takes entries at once again");
         h.set(5, entry(50), false, None);
         assert_eq!(read(5), entry(50));
-    }
-
-    /// Whichever threads submit, a slot ends with the last entry it was given.
-    #[test]
-    fn late_entries_of_a_slot_reach_the_gpu_in_order() {
-        let (Some(_), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
-            println!("SKIPPED late_entries_of_a_slot_reach_the_gpu_in_order: no Metal bridge");
-            return;
-        };
-        let entry = |v: u64| Entry { gpu: v, view: v + 1, metadata: v + 2 };
-        let submit = || crate::metal::queue::queue_uploads(crate::metal::Stream::default(), Vec::new());
-        // As after the slot's wrap went with work running: its entries are the GPU's to write.
-        h.deferred_forget_bits[0].fetch_or(1 << 5, Ordering::Release);
-        for round in 0..100u64 {
-            let done = AtomicBool::new(false);
-            let last = round * 1000 + 40;
-            std::thread::scope(|s| {
-                for _ in 0..3 {
-                    s.spawn(|| {
-                        while !done.load(Ordering::Relaxed) {
-                            submit();
-                        }
-                    });
-                }
-                for v in round * 1000 + 1..=last {
-                    h.set(5, entry(v), false, None);
-                }
-                done.store(true, Ordering::Relaxed);
-            });
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while h.late_bits[0].load(Ordering::Acquire) != 0 {
-                submit();
-                assert!(std::time::Instant::now() < until, "the GPU wrote the entries");
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
-            // SAFETY: inside the entries.
-            assert_eq!(unsafe { h.entries.add(5).read() }, entry(last), "round {round}");
-        }
     }
 
     #[test]
@@ -6118,9 +6078,7 @@ mod tests {
             assert_eq!(unsafe { strides.at.cast::<u32>().add(slot_a as usize).read() }, stride1);
         }
 
-        // Re-mirror slot_a before finish_forgotten_slots runs: must route through GPU K_COPY (ours: no other test's
-        // submission takes it).
-        let taking = crate::metal::queue::taking_patches();
+        // Re-mirror slot_a before finish_forgotten_slots runs: must route through GPU K_COPY.
         heap.set_slot(slot_a, e2, Some((addr2, stride2)), false, None);
         heap.keys[slot_a as usize].store(0x7000_0099, Ordering::Release);
         assert!(has_late(), "re-mirror of deferred-forgotten slot must mark HAS_LATE");
@@ -6140,7 +6098,6 @@ mod tests {
             assert_eq!(m.errors(), errs0, "Metal error on deferred-forget GPU patch");
             drop(st);
         }
-        drop(taking);
         assert_eq!(unsafe { heap.entries.add(slot_a as usize).read() }, e2, "GPU K_COPY must land e2 into slot_a");
         if let Some((_, addresses, _)) = &heap.memory {
             assert_eq!(unsafe { addresses.at.cast::<[u32; 4]>().add(slot_a as usize).read() }, addr2);

@@ -84,6 +84,20 @@ static int mtl4_tbdr_pipe_on(void)
     return on;
 }
 
+// WINMAC_MTL4_EARLY_COMMIT=<ms> (off unless set): a submission that has been encoded for <ms> is committed in parts
+// (mtl4-cmd-submit.h). For Macs where the GPU waits for the submit thread; one the GPU holds back gains nothing.
+static _Atomic u64 mtl4_early_parts;
+static u64 mtl4_early_commit_ns(void)
+{
+    static long long ns = -1;
+    if (ns < 0) {
+        const char *e = getenv("WINMAC_MTL4_EARLY_COMMIT");
+        double ms = e ? atof(e) : 0;
+        ns = ms > 0 && ms < 1000 ? (long long)(ms * 1e6) : 0;
+        if (ns) fprintf(stderr, "winmac_metal: submissions are committed in parts every %.2f ms of encoding (WINMAC_MTL4_EARLY_COMMIT)\n", ms);
+    }
+    return (u64)ns;
+}
 static int mtl4_blit_coalesce_mode(void)
 {
     static int mode = -1;
@@ -127,18 +141,6 @@ static int mtl4_mesh_war_mode(void)
     if (on < 0) {
         const char *e = getenv("WINMAC_MTL4_MESH_WAR");
         on = (e && !strcmp(e, "0")) ? 0 : 1;
-    }
-    return on;
-}
-
-// WINMAC_MTL4_CLAMP_BARRIER=1: a barrier in the open compute encoder orders a batch of clamped arguments before the
-// indirect dispatches that run from them. Without it the encoder ends after every batch and another begins.
-static int mtl4_clamp_barrier_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("WINMAC_MTL4_CLAMP_BARRIER");
-        on = (e && strcmp(e, "1") == 0) ? 1 : 0;
     }
     return on;
 }

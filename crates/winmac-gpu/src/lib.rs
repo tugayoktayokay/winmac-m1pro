@@ -264,8 +264,6 @@ mod serial_clocks;
 // mac: the lists' slot steps, counted, and `WINMAC_SLOT_STEPS`.
 #[cfg(any(windows, test))]
 mod slot_steps;
-// mac: locks and counts kept apart by thread.
-mod spread;
 // The copies into host copies, counted, and
 // `WINMAC_NMT_COPIES`; plain std, so its tests
 // run everywhere.
@@ -296,9 +294,6 @@ mod sync_census;
 mod switch;
 #[cfg(windows)]
 mod tdr;
-// Which of the title's threads macOS runs first (`WINMAC_THREAD_ORDER`); its rules are plain std, so their tests run
-// everywhere.
-pub mod thread_order;
 mod wait_probe;
 mod whole_changed;
 mod hot_pages;
@@ -566,6 +561,11 @@ pub use winmac_pipeline::make_dir;
 #[cfg(windows)]
 pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     metal::bridge::promote_current_thread_qos(realtime)
+}
+
+/// Whether `[at, at + len)` is mapped and writable, without Wine's memory lock; `None`: Wine must be asked.
+pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    metal::bridge::memory_writable(at, len)
 }
 
 #[cfg(test)]

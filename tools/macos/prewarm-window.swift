@@ -34,7 +34,7 @@ final class Prewarm: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.file = file
         self.parent = parent
         super.init()
-        panel.title = "Silvex • Shader pack"
+        panel.title = "WinMac • Shader pack"
         panel.delegate = self
         panel.isReleasedWhenClosed = false
         let content = panel.contentView!
@@ -75,7 +75,7 @@ final class Prewarm: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isPipelines = true
         stageStart = Date()
         hasDeterminateProgress = false
-        panel.title = "Silvex • Metal pipelines"
+        panel.title = "WinMac • Metal pipelines"
         panel.level = .floating
         if totalSteps > 1 {
             stage.stringValue = "Building Metal pipelines (2/\(totalSteps))"
@@ -111,7 +111,7 @@ final class Prewarm: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if line == "WINMAC_STAGE shaders" {
             stageStart = Date()
             hasDeterminateProgress = false
-            panel.title = "Silvex • Shader pack"
+            panel.title = "WinMac • Shader pack"
             panel.level = .floating
             stage.stringValue = totalSteps > 1 ? "Translating shaders (1/\(totalSteps))" : "Processing shader pack"
             percent.stringValue = "0:00"
@@ -279,9 +279,6 @@ guard CommandLine.arguments.count == 3, let file = FileHandle(forReadingAtPath: 
       let parent = pid_t(CommandLine.arguments[2]), parent > 0 else { exit(2) }
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-if let file = ProcessInfo.processInfo.environment["WINMAC_APP_ICON"], let icon = NSImage(contentsOfFile: file) {
-    app.applicationIconImage = icon
-}
 let observer = Prewarm(file: file, parent: parent)
 app.delegate = observer
 app.run()
