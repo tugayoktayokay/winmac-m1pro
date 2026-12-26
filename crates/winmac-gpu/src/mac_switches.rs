@@ -57,6 +57,8 @@ pub(crate) fn mesh_pull() -> bool {
 
 fn mesh_pull_from(pull: Option<&str>, metal4: Option<&str>) -> bool {
     setting(pull, false) && metal4 == Some("1")
+}
+
 /// `WINMAC_GLASS_SMOOTH=<1..50>` (off unless set above 1): how many times as much the neighbouring rays count where the
 /// title makes its half size reflections on glass full size. The title takes nearly only the nearest ray and keeps what
 /// it has for half a second, so on glass that moves one frame's noise stays as blocks. Part of the translation of one

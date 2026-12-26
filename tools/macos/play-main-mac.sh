@@ -153,10 +153,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   [ "${WINMAC_METAL_NATIVE_SAMPLES:-}" = 1 ] && d WINMAC_BIAS_AS_GRADIENTS 0
   mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
   if [ "$mem" -gt 0 ] && [ "$mem" -le 17179869184 ]; then
-    # 16 GB and less: the 16gb set's protections apply even when no launcher names a set (and its 250 ms pipeline
-    # budgets keep streaming bursts from dropping draws). Its budget is not 45% of RAM (7.2 GiB), which stood below
-    # the 8 GiB residency set itself so every empty heap was pruned on every look; 10 GiB sits beside the governor's.
-    d WINMAC_SET 16gb
+    # 16 GB and less: flat 250 ms pipeline budgets in place of LIVE_BUDGET's 12-20 ms burst window, so streaming
+    # bursts do not leave thousands of draws out (#350). WINMAC_SET stays what the caller chose (BUF_HEAP_MB
+    # default stays 32). The budget is not 45% of RAM (7.2 GiB), which stood below the 8 GiB residency set itself
+    # so every empty heap was pruned on every look; ~9.9 GiB sits beside the governor's, and keep_heaps keeps a floor.
+    d WINMAC_GRAPHICS_BUDGET_MS 250
+    d WINMAC_COMPUTE_BUDGET_MS 250
+    d WINMAC_METAL_GOVERNOR 1
     d WINMAC_METAL_BUDGET_GB "$(awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.62}')"
     d WINMAC_METAL_MEMLOG 1
     d WINMAC_METAL_TEX_MIP_DROP 0
@@ -367,6 +370,19 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
       d WINMAC_THREAD_ORDER 1
       d WINMAC_METAL_THREAD_PRIORITY submit,completion
       d WINMAC_METAL_SWEEP_SPREAD 1
+      ;;
+  esac
+  # Metal 4 picture passes, wired in this tree and measured on this Mac's GPU: AMBIENT_SMOOTH cuts shade grain from
+  # 0.0259 to 0.0023 and its pass is faster (0.451 -> 0.270 ms); CALM holds blinking (0.10 -> 0.02, bright-window bars
+  # 2.94 -> 1.31) with 0.0 % lag on steady brightening; RIM and UNCOVERED smooth moving outlines and cut the tremble
+  # of a wall behind what moves by ~45 %, pixels away unchanged (tests/mfx-calm.sh, tests/ambient-smooth.sh).
+  case "$fg_family" in
+    1007|1008)
+      d WINMAC_METAL_AMBIENT_SMOOTH 1
+      d WINMAC_METALFX_CALM 0.8
+      d WINMAC_METALFX_CALM_EDGES 1
+      d WINMAC_METALFX_RIM 1
+      d WINMAC_METALFX_UNCOVERED 1
       ;;
   esac
   if [ "$fg_family" = 1007 ]; then d WINMAC_LAMP_SHADOWS 8; fi
