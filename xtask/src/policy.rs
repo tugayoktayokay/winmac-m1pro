@@ -185,11 +185,17 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             | "tools/macos/tests/BenchmarkTests.swift"
             | "tools/macos/launcher/Info.plist"
     ) || (path.starts_with("tools/macos/launcher/") && ext.as_deref() == Some("swift"));
+    // Third-party licence notices bundled under licenses/ (Wine, GMP, Nettle, GnuTLS):
+    // their file names have no extension on the list, but every content check below
+    // (size limit, binary signatures, NUL bytes, hex/base64 runs) still applies to them.
+    let license_notice = path.starts_with("licenses/")
+        && (name.ends_with("AUTHORS") || name.contains("COPYING") || name.contains("LICENSE") || name.contains("LICENCE"));
     // The community config server (a Cloudflare Worker, its schema and its page), only in its own folder.
     let community_source = path.starts_with("tools/community/")
         && matches!(ext.as_deref(), Some("js" | "html" | "sql" | "jsonc"));
     let allowed = path == "tools/macos/prewarm-window.swift"
         || readme_art
+        || license_notice
         || community_source
         || launcher_source
         || metal_source
@@ -313,6 +319,26 @@ mod tests {
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
         assert!(check("tools/macos/patches/x.patch", b"--- a/x.c\n+++ b/x.c\n").is_empty());
+    }
+
+    /// Bundled licence notices pass the file-type allowlist by name, and still get every content check.
+    #[test]
+    fn license_notices_pass_as_text_and_still_reject_payloads() {
+        for path in [
+            "licenses/Wine-LICENSE",
+            "licenses/Wine-COPYING.LIB",
+            "licenses/Wine-AUTHORS",
+            "licenses/gmp-6.3.0-COPYING.LESSERv3",
+            "licenses/gnutls-3.8.13-COPYING.LESSERv2",
+        ] {
+            assert!(check(path, b"Copyright (C) Free Software Foundation\n").is_empty(), "{path}");
+            assert!(!check(path, b"MZ\x90\x00 binary").is_empty(), "{path} accepted a PE image");
+            assert!(!check(path, b"text\0more").is_empty(), "{path} accepted NUL bytes");
+            assert!(!check(path, &vec![b'a'; super::MAX_FILE_SIZE + 1]).is_empty(), "{path} accepted an oversized file");
+        }
+        assert!(!check("src/Wine-LICENSE", b"plain text").is_empty(), "outside licenses/ a bare name is refused");
+        let hex: String = synthetic(600).map(|b| format!("{b:02x}")).collect();
+        assert!(!check("licenses/Wine-LICENSE", hex.as_bytes()).is_empty(), "licence path accepted a hex run");
     }
 
     /// `.patch` files get the same size, magic, binary and hex checks as
