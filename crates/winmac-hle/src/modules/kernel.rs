@@ -7,7 +7,8 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::atomic::{AtomicI32, AtomicPtr};
 
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
@@ -370,6 +371,65 @@ fn refuse(file: &str) {
     tracing::warn!(dll = file, from = %host::callers(), "a host DLL outside the host policy: refused");
 }
 
+/// The title's `main` arguments: the count and the vector that `__argc` and
+/// `__argv` would hold in a process of the title's own. Atomics, as the title
+/// gets the address of each and may write there.
+struct TitleArgs {
+    argc: AtomicI32,
+    argv: AtomicPtr<AtomicPtr<c_char>>,
+    /// What `argv` points to: a pointer into each of `_strings`, then a null.
+    _vector: Box<[AtomicPtr<c_char>]>,
+    _strings: Vec<CString>,
+}
+
+static TITLE_ARGS: std::sync::OnceLock<TitleArgs> = std::sync::OnceLock::new();
+
+/// Sets the title's executable and arguments, once, before the title starts.
+/// Without it the title reads ours from the host's C runtime, where its first
+/// argument is our subcommand (it compares `argv[1]` alone with `-skipToIIS`).
+/// From VODKA (GPL-3.0).
+pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
+    let _ = TITLE_ARGS.set(TitleArgs::new(exe, args));
+}
+
+impl TitleArgs {
+    fn new(exe: &std::path::Path, args: &[String]) -> Self {
+        let strings: Vec<CString> = std::iter::once(exe.to_string_lossy().into_owned())
+            .chain(args.iter().cloned())
+            .filter_map(|arg| CString::new(arg).ok())
+            .collect();
+        // The vector ends with a null pointer, as the C runtime's does.
+        let mut vector: Box<[AtomicPtr<c_char>]> = strings
+            .iter()
+            .map(|arg| arg.as_ptr().cast_mut())
+            .chain(std::iter::once(std::ptr::null_mut()))
+            .map(AtomicPtr::new)
+            .collect();
+        TitleArgs {
+            argc: AtomicI32::new(strings.len() as i32),
+            argv: AtomicPtr::new(vector.as_mut_ptr()),
+            _vector: vector,
+            _strings: strings,
+        }
+    }
+}
+
+/// `int* __p___argc()`: the address of the title's argument count.
+pub extern "C" fn __p___argc() -> *mut i32 {
+    match TITLE_ARGS.get() {
+        Some(args) => args.argc.as_ptr(),
+        None => host::argc(),
+    }
+}
+
+/// `char*** __p___argv()`: the address of the title's argument vector.
+pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
+    match TITLE_ARGS.get() {
+        Some(args) => args.argv.as_ptr().cast(),
+        None => host::argv(),
+    }
+}
+
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
 /// Suspends only the title's own threads. Under Wine on Rosetta, a thread
@@ -416,6 +476,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SuspendThread),
+            hle_export!(__p___argc),
+            hle_export!(__p___argv),
         ],
     }
 }
@@ -449,6 +511,14 @@ mod host {
 
     // SAFETY (every function): forwarding the title's own arguments to the
     // host API of the same name.
+
+    pub(super) fn argc() -> *mut i32 {
+        host!("ucrtbase.dll", "__p___argc": extern "C" fn() -> *mut i32)()
+    }
+
+    pub(super) fn argv() -> *mut *mut *mut std::ffi::c_char {
+        host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)()
+    }
 
     pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
         // SAFETY: see above.
@@ -590,6 +660,14 @@ mod host {
 mod host {
     use std::ffi::c_void;
 
+    pub(super) fn argc() -> *mut i32 {
+        std::ptr::null_mut()
+    }
+
+    pub(super) fn argv() -> *mut *mut *mut std::ffi::c_char {
+        std::ptr::null_mut()
+    }
+
     pub(super) fn get_module_handle_w(_: *const u16) -> *mut c_void {
         std::ptr::null_mut()
     }
@@ -658,6 +736,22 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title finds its first argument at `argv[1]`, after its own path,
+    /// and the vector ends with a null pointer.
+    #[test]
+    fn title_arguments_follow_its_path() {
+        set_title_args(std::path::Path::new("game.exe"), &["-skipToIIS".into()]);
+        // SAFETY: both addresses are of `TITLE_ARGS`, which holds `argc`
+        // strings and a null.
+        unsafe {
+            assert_eq!(*__p___argc(), 2);
+            let argv = *__p___argv();
+            assert_eq!(CStr::from_ptr(*argv), c"game.exe");
+            assert_eq!(CStr::from_ptr(*argv.add(1)), c"-skipToIIS");
+            assert!((*argv.add(2)).is_null());
+        }
+    }
 
     /// A thread of ours (started outside any title image) is not stopped
     /// when the title asks to suspend it.

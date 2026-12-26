@@ -103,6 +103,7 @@ pub fn run(
     strict: bool,
     execute: bool,
     console: Console,
+    title_args: &[String],
 ) -> Result<u32> {
     use std::sync::Arc;
     use winmac_hle::{HleResolver, HostPolicy};
@@ -190,6 +191,7 @@ pub fn run(
     drop(prepared);
     winmac_hle::runtime::set_main_image(image.base());
     winmac_hle::runtime::set_image_path(image.base(), exe);
+    winmac_hle::modules::kernel::set_title_args(exe, title_args);
     // Driving keys and direct mouse look (supported build only). No title thread runs yet.
     let xbox = winmac_hle::modules::gameinput::xbox_layout();
     let scene = winmac_loader::scene::wanted() && winmac_gpu::wine_darwin();
@@ -1375,7 +1377,14 @@ mod cpu_check_tests {
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<u32> {
+pub fn run(
+    _: &Path,
+    _: Unimplemented,
+    _: bool,
+    _: bool,
+    _: Console,
+    _: &[String],
+) -> Result<u32> {
     anyhow::bail!("running titles requires Windows")
 }
 
