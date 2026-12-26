@@ -23,7 +23,9 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
 // Memory policy (24 GB Macs): WINMAC_METAL_BUDGET_GB caps the device's
 // allocated size. Above it, empty heaps are given back at once (keep 0) instead
 // of staying resident. WINMAC_METAL_KEEP_HEAPS=<tex>,<rt>,<buf> sets how many
-// empty heaps each pool keeps below the budget (default 2,1,2).
+// empty heaps each pool keeps below the budget (default 2,1,2). Over the budget it used to keep none at all: on
+// a 16 GB Mac whose device stands over the target all session, every empty heap was destroyed and wired again on
+// its next use. A small warm floor stays over the budget too (WINMAC_METAL_KEEP_OVER, default 1,1,2).
 static double budget_gb(void)
 {
     static double v = -1;
@@ -50,8 +52,15 @@ static void keep_heaps(NSUInteger out[3])
         const char *e = getenv("WINMAC_METAL_KEEP_HEAPS");
         if (e) sscanf(e, "%lu,%lu,%lu", (unsigned long *)&k[0], (unsigned long *)&k[1], (unsigned long *)&k[2]);
     }
+    static NSUInteger floor_over[3] = {1, 1, 2};
+    static int floor_init;
+    if (!floor_init) {
+        floor_init = 1;
+        const char *e = getenv("WINMAC_METAL_KEEP_OVER");
+        if (e) sscanf(e, "%lu,%lu,%lu", (unsigned long *)&floor_over[0], (unsigned long *)&floor_over[1], (unsigned long *)&floor_over[2]);
+    }
     int over = over_budget();
-    for (int i = 0; i < 3; i++) out[i] = over ? 0 : k[i];
+    for (int i = 0; i < 3; i++) out[i] = (over && floor_over[i] < k[i]) ? floor_over[i] : k[i];
 }
 
 static void prune_empty_tex_heaps(void)

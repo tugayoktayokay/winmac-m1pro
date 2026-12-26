@@ -87,7 +87,7 @@ fn fields(preset: &str, keep: &str) -> Option<Vec<Field>> {
         _ => return None,
     };
     let kept: Vec<&str> = keep.split(',').map(str::trim).collect();
-    Some(lists.iter().flat_map(|l| l.iter().copied()).filter(|f| !kept.contains(&f.0)).collect())
+    Some(lists.iter().flat_map(|l| l.iter().copied()).filter(|f| !kept.contains(&f.0) && !winmac_hle::title_fields::overridden_at(f.1)).collect())
 }
 
 fn read(block: &[u8], at: usize, kind: Low) -> Low {

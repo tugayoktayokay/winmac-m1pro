@@ -152,7 +152,15 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # part of the translation cache's key. WINMAC_BIAS_AS_GRADIENTS=1 still overrides.
   [ "${WINMAC_METAL_NATIVE_SAMPLES:-}" = 1 ] && d WINMAC_BIAS_AS_GRADIENTS 0
   mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
-  if [ "$mem" -gt 0 ] && [ "$mem" -le 34359738368 ]; then
+  if [ "$mem" -gt 0 ] && [ "$mem" -le 17179869184 ]; then
+    # 16 GB and less: the 16gb set's protections apply even when no launcher names a set (and its 250 ms pipeline
+    # budgets keep streaming bursts from dropping draws). Its budget is not 45% of RAM (7.2 GiB), which stood below
+    # the 8 GiB residency set itself so every empty heap was pruned on every look; 10 GiB sits beside the governor's.
+    d WINMAC_SET 16gb
+    d WINMAC_METAL_BUDGET_GB "$(awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.62}')"
+    d WINMAC_METAL_MEMLOG 1
+    d WINMAC_METAL_TEX_MIP_DROP 0
+  elif [ "$mem" -gt 0 ] && [ "$mem" -le 34359738368 ]; then
     d WINMAC_METAL_BUDGET_GB "$(awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.45}')"
     d WINMAC_METAL_MEMLOG 1
     # No mip level is left out. With the two finest levels left out, characters' skin showed coloured noise where the
@@ -347,6 +355,24 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # cause is not known: an M3 Max had no error in four runs with alias visibility alone added to v0.1.15 (#562). Without
   # it far scenery can blink, as in v0.1.15 (WINMAC_WAIT_FOR_CULL=1). Each value set by hand still wins.
   if [ "$fg_family" = 1009 ]; then d WINMAC_MTL4_ALIAS_VISIBILITY 0; fi
+  # Apple family 7 and 8 (M1, M2): scheduling and periodic-sweep defaults. The title's 13 job threads ask HIGHEST
+  # and otherwise rank above Metal's own dispatch hand-off thread and our submit threads (WINMAC_THREAD_ORDER
+  # lowers them); submit and completion threads also take USER_INTERACTIVE QoS (WINMAC_METAL_THREAD_PRIORITY).
+  # Under Rosetta a guarded-page write waits on Rosetta's single exception thread at rank 31, below the job
+  # threads' rank 49: WINMAC_FAULT_PRIORITY (tests/fault-priority.sh) moves it to rank 63 (18-54 ms waits gone).
+  # SWEEP_SPREAD spreads the every-15th-frame scan of ~50,000 textures over all 15 frames instead of stalling one.
+  case "$fg_family" in
+    1007|1008)
+      d WINMAC_FAULT_PRIORITY 1
+      d WINMAC_THREAD_ORDER 1
+      d WINMAC_METAL_THREAD_PRIORITY submit,completion
+      d WINMAC_METAL_SWEEP_SPREAD 1
+      ;;
+  esac
+  if [ "$fg_family" = 1007 ]; then d WINMAC_LAMP_SHADOWS 8; fi
+  # The estimated light's sample noise changes every frame instead of drawing a fixed dot pattern on walls,
+  # tiles and metal that the temporal upscaler cannot blend (same GPU time on M5 Pro).
+  d WINMAC_AMBIENT_NOISE_MOVES 1
   if [ "${WINMAC_SET:-}" = 16gb ]; then d WINMAC_METAL_BUF_HEAP_MB 64
   elif [ "$fg_family" = 1009 ]; then d WINMAC_METAL_BUF_HEAP_MB 256
   else d WINMAC_METAL_BUF_HEAP_MB 32; fi

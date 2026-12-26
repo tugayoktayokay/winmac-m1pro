@@ -108,6 +108,69 @@ const FIELDS: &[(&str, usize, Kind)] = &[
     ("manual_mip_bias", 0x620, Kind::F32),
 ];
 
+/// Documented raise-only quality and shadow switches (`docs/tuning.md`): each raises its field to at least the
+/// asked level and never lowers what the profile (or a preset) already holds higher. `(env var, field in FIELDS)`.
+const FLOOR_ENVS: &[(&str, &str)] = &[
+    ("WINMAC_TREE_QUALITY", "tree_quality"),
+    ("WINMAC_IMPOSTER_QUALITY", "imposter_quality"),
+    ("WINMAC_LIGHTING_QUALITY", "lighting_quality"),
+    ("WINMAC_TIMECYCLE_QUALITY", "timecycle_quality"),
+    ("WINMAC_POM_QUALITY", "pom_quality"),
+    ("WINMAC_GRASS_SHADOWS", "shadow_grass_shadows"),
+    ("WINMAC_SEE_THROUGH_SHADOWS", "shadow_alpha_shadow_quality"),
+    ("WINMAC_WATER_WAVES", "water_surface_wave_sim_quality"),
+    ("WINMAC_WATER_TESSELLATION", "water_tessellation_quality"),
+    ("WINMAC_LONG_SHADOWS", "shadow_long_shadows"),
+    ("WINMAC_TREE_TESSELLATION", "tree_tessellation_enabled"),
+];
+
+fn parse_floor(kind: Kind, text: &str) -> Option<[u8; 4]> {
+    let v = text.trim().parse::<i32>().ok()?;
+    match kind {
+        Kind::I32 if (0..=3).contains(&v) => Some(v.to_le_bytes()),
+        Kind::Bool if v == 0 || v == 1 => Some(if v == 1 { [1, 0, 0, 0] } else { [0; 4] }),
+        _ => None,
+    }
+}
+
+/// The floor's bytes where it raises what `cur` holds (never lowers it); `None` otherwise.
+fn raised(kind: Kind, cur: &[u8], want: &[u8; 4]) -> Option<[u8; 4]> {
+    let mut four = [0u8; 4];
+    four[..cur.len().min(4)].copy_from_slice(&cur[..cur.len().min(4)]);
+    match kind {
+        Kind::I32 => {
+            let c = i32::from_le_bytes(four);
+            let w = i32::from_le_bytes(*want);
+            (w > c && (0..=3).contains(&w)).then_some(*want)
+        }
+        Kind::Bool => (cur.len() >= 1 && four[0] == 0 && want[0] == 1).then_some(*want),
+        _ => None,
+    }
+}
+
+fn floors() -> &'static [(&'static str, usize, Kind, [u8; 4])] {
+    static FLOORS: OnceLock<Vec<(&'static str, usize, Kind, [u8; 4])>> = OnceLock::new();
+    FLOORS.get_or_init(|| {
+        let mut out = Vec::new();
+        for &(env, field) in FLOOR_ENVS {
+            let Some(&(key, at, kind)) = FIELDS.iter().find(|f| f.0 == field) else { continue };
+            let Ok(val) = std::env::var(env) else { continue };
+            match parse_floor(kind, &val) {
+                Some(bytes) if !(kind == Kind::Bool && bytes[0] == 0) => out.push((key, at, kind, bytes)),
+                Some(_) => {} // 0 on a raise-only switch asks for nothing
+                None => tracing::warn!(env, value = %val, "quality switch: not a level of this field, ignored"),
+            }
+        }
+        out
+    })
+}
+
+/// Whether an offset has a raise-only switch set in this launch: `low_preset` leaves these fields alone so
+/// [`applying`] is the value the block gets.
+pub fn overridden_at(offset: usize) -> bool {
+    floors().iter().any(|&(_, at, _, _)| at == offset)
+}
+
 /// The block's size: a field must lie inside it.
 const BLOCK: usize = 0x6F8;
 
@@ -198,6 +261,18 @@ pub(crate) unsafe fn applying(settings: *mut u8) {
             tracing::info!(name, was, "WINMAC_TITLE_SET: written into the title's settings");
         }
     }
+    for &(name, at, kind, bytes) in floors() {
+        // SAFETY: the caller's block.
+        let Some(was) = (unsafe { held(settings, at, kind) }) else { continue };
+        let n = if kind == Kind::Bool { 1 } else { 4 };
+        // SAFETY: `at + n` is inside the block (`held` checked `at + 4`).
+        let cur = unsafe { std::slice::from_raw_parts(settings.add(at), n) };
+        if let Some(next) = raised(kind, cur, &bytes) {
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(next.as_ptr(), settings.add(at), n) };
+            tracing::info!(name, was, "quality switch raised a field in the title's settings");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -235,5 +310,20 @@ mod tests {
             block[0x619] = 7;
             assert_eq!(held(block.as_ptr(), 0x619, Kind::Bool), None);
         }
+    }
+
+    #[test]
+    fn quality_floors_only_raise_and_map_to_fields() {
+        for &(_, field) in FLOOR_ENVS {
+            assert!(FIELDS.iter().any(|f| f.0 == field), "{field} is not a field");
+        }
+        assert_eq!(parse_floor(Kind::I32, " 2 "), Some(2i32.to_le_bytes()));
+        assert_eq!(parse_floor(Kind::I32, "4"), None);
+        assert_eq!(raised(Kind::I32, &0i32.to_le_bytes(), &2i32.to_le_bytes()), Some(2i32.to_le_bytes()));
+        assert_eq!(raised(Kind::I32, &3i32.to_le_bytes(), &1i32.to_le_bytes()), None);
+        assert_eq!(raised(Kind::I32, &2i32.to_le_bytes(), &2i32.to_le_bytes()), None);
+        assert_eq!(raised(Kind::Bool, &[0], &[1, 0, 0, 0]), Some([1, 0, 0, 0]));
+        assert_eq!(raised(Kind::Bool, &[1], &[1, 0, 0, 0]), None);
+        assert!(!overridden_at(0x5c8), "unset env sets no floor");
     }
 }
