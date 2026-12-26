@@ -1,8 +1,9 @@
 //! Mesh shader output signatures, counts and lane indices.
 
-use super::{Attr, Bin, HashMap, Lower, SigElement, V, Why, pred};
+use super::{Attr, Bin, HashMap, Lower, SigElement, V, Val, Why, pred};
+use crate::emit::bitcode::Term;
 use crate::emit::mesh_size;
-use crate::emit::shader::{Mesh, Shader};
+use crate::emit::shader::{Mesh, PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RING, Shader};
 
 /// Semantic key `(UPPERCASE_NAME, index)` -> 4-bit absolute channel mask of
 /// arbitrary (`kind == 0`) inputs read by the paired pixel shader.
@@ -814,6 +815,17 @@ impl Lower<'_> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if self.x.mac.mesh_pull {
+            // Mac (`Mac::mesh_pull`): no counts to set; every thread's
+            // primitive starts culled in the scratch ring (the draw takes
+            // every thread's of every group).
+            if let Some(why) = pull_refused(&self.s.outputs, &self.s.prims) {
+                return Err(why);
+            }
+            let first = self.pull_base().3;
+            self.pull_indices([first; 3]);
+            return Ok(());
+        }
         let void = self.s.t.void;
         let e = self.s.entry;
         let p = set_mesh_counts(&mut self.s, mesh, threads);
@@ -831,6 +843,83 @@ impl Lower<'_> {
         );
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// Mac (`Mac::mesh_pull`): the scratch ring's handle, the bytes there of
+    /// this thread's vertex and of its primitive's indices, and the group's
+    /// first vertex counted from the ring's start (`emit::Options::mesh_pull`
+    /// has the layout), made in the entry block.
+    pub(super) fn pull_base(&mut self) -> (V, V, V, V) {
+        if let Some(made) = self.pull {
+            return made;
+        }
+        let saved = self.cur;
+        self.cur = self.s.entry;
+        let c = self.cur;
+        let record = self.s.root_srv_handle(PULL_RECORD);
+        let ring = self.s.root_uav_handle(PULL_RING, false);
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+        let (at, first_at) = (self.s.m.i32(0), self.s.m.i32(8));
+        let (vertices_at, indices_at) = self.raw_pair(record, at);
+        let draw_first = self.raw_dword(record, first_at);
+        let threads = self.s.m.i32(self.s.threads.expect("mesh")[0]);
+        let in_draw = self.s.m.bin(c, Bin::Mul, group, threads);
+        let thread = self.mesh_thread();
+        let slot = self.s.m.bin(c, Bin::Add, in_draw, thread);
+        let stride = pull_layout(&self.s.outputs).1;
+        let (vertex_bytes, index_bytes) = (self.s.m.i32(stride), self.s.m.i32(PULL_INDEX_BYTES));
+        let v = self.s.m.bin(c, Bin::Mul, slot, vertex_bytes);
+        let vertex = self.s.m.bin(c, Bin::Add, vertices_at, v);
+        let i = self.s.m.bin(c, Bin::Mul, slot, index_bytes);
+        let index = self.s.m.bin(c, Bin::Add, indices_at, i);
+        let first = self.s.m.bin(c, Bin::Add, draw_first, in_draw);
+        self.cur = saved;
+        let made = (ring, vertex, index, first);
+        self.pull = Some(made);
+        made
+    }
+
+    /// Mac (`Mac::mesh_pull`): this thread's primitive's indices to the
+    /// scratch ring, in the current block.
+    pub(super) fn pull_indices(&mut self, indices: [V; 3]) {
+        let (ring, _, at, _) = self.pull_base();
+        self.pull_store(ring, at, &indices);
+    }
+
+    /// Mac (`Mac::mesh_pull`): channels of this thread's vertex (output
+    /// element, channel, the bits; sorted) to the scratch ring, in the
+    /// current block: neighbouring channels in one store.
+    pub(super) fn pull_vertex(&mut self, stores: &[(usize, u8, V)]) {
+        let (ring, vertex, ..) = self.pull_base();
+        let places = pull_layout(&self.s.outputs).0;
+        let mut rest = stores;
+        while let Some(&(id, col, _)) = rest.first() {
+            let n = rest
+                .iter()
+                .take(4)
+                .zip(col..)
+                .take_while(|&(s, c)| (s.0, s.1) == (id, c))
+                .count();
+            let (run, after) = rest.split_at(n);
+            rest = after;
+            // (An element without a register has no place: nothing reads it.)
+            let Some(place) = places[id] else { continue };
+            let values: Vec<V> = run.iter().map(|s| s.2).collect();
+            let byte = self.s.m.i32(place + 4 * u32::from(col));
+            let at = self.s.m.bin(self.cur, Bin::Add, vertex, byte);
+            self.pull_store(ring, at, &values);
+        }
+    }
+
+    /// One to four dwords at byte `at` of raw buffer `ring`.
+    fn pull_store(&mut self, ring: V, at: V, values: &[V]) {
+        let (undef, void) = (self.s.m.undef(self.s.t.i32), self.s.t.void);
+        let mut args = vec![ring, at, undef];
+        args.extend(values);
+        args.resize(3 + 4, undef);
+        args.push(self.s.m.i8((1u8 << values.len()) - 1));
+        args.push(self.s.m.i32(4));
+        self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -853,13 +942,133 @@ impl Lower<'_> {
     }
 }
 
+/// Mac (`Mac::mesh_pull`): where each output element of a vertex is in the
+/// scratch ring (bytes from the vertex's start; none for an element without
+/// a register), and the bytes of a vertex: the elements one after another,
+/// four bytes a component.
+pub(crate) fn pull_layout(outputs: &[SigElement]) -> (Vec<Option<u32>>, u32) {
+    let mut bytes = 0;
+    let places = outputs
+        .iter()
+        .map(|e| {
+            e.row.map(|_| {
+                let at = bytes;
+                bytes += 4 * u32::from(e.cols);
+                at
+            })
+        })
+        .collect();
+    (places, bytes.max(4))
+}
+
+/// Mac (`Mac::mesh_pull`): why a mesh program with these outputs has no
+/// compute form, if it has none.
+pub(crate) fn pull_refused(outputs: &[SigElement], prims: &[SigElement]) -> Option<Why> {
+    if !prims.is_empty() {
+        return Some("mesh pull: per-primitive outputs");
+    }
+    if !outputs.iter().any(|e| e.kind == 3 && e.row.is_some()) {
+        return Some("mesh pull: no position");
+    }
+    if outputs.iter().any(|e| !matches!(e.kind, 0 | 3)) {
+        return Some("mesh pull: a system value besides the position (clip distances and the like)");
+    }
+    None
+}
+
+/// Mac (`Mac::mesh_pull`): the vertex program of a mesh program with these
+/// outputs: the same output signature, each element loaded from the scratch
+/// ring (root SRV `t`[`PULL_RING`]) at `SV_VertexID` times the bytes of a
+/// vertex plus the element's place ([`pull_layout`]). The indices count from
+/// the ring's start, so the draw's base vertex is 0 (Metal Shader
+/// Converter's `SV_VertexID` leaves a base vertex out).
+pub(crate) fn pull_vertex(outputs: &[SigElement]) -> Vec<u8> {
+    let (places, stride) = pull_layout(outputs);
+    let mut s = Shader::new(false);
+    s.inputs.push(SigElement {
+        name: "SV_VertexID".into(),
+        index: 0,
+        kind: 1,
+        comp: 5,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    });
+    let kept: Vec<(&SigElement, u32)> = outputs.iter().zip(places).filter_map(|(e, p)| Some((e, p?))).collect();
+    s.outputs = kept.iter().map(|(e, _)| SigElement { usage: (1u8 << e.cols) - 1, ..(*e).clone() }).collect();
+    let b = s.entry;
+    let (void, i32t) = (s.t.void, s.t.i32);
+    let undef = s.m.undef(i32t);
+    let args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), undef];
+    let vertex = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+    let ring = s.root_srv_handle(PULL_RING);
+    let bytes = s.m.i32(stride);
+    let base = s.m.bin(b, Bin::Mul, vertex, bytes);
+    for (id, &(e, place)) in kept.iter().enumerate() {
+        let (load, ret, store) = if e.comp == 9 {
+            ("rawBufferLoad.f32", s.t.res_ret, "storeOutput.f32")
+        } else {
+            ("rawBufferLoad.i32", s.t.res_ret_i32, "storeOutput.i32")
+        };
+        let byte = s.m.i32(place);
+        let at = s.m.bin(b, Bin::Add, base, byte);
+        let (mask, align) = (s.m.i8((1u8 << e.cols) - 1), s.m.i32(4));
+        let loaded = s.op(b, load, Attr::ReadOnly, ret, 139, &[ring, at, undef, mask, align]);
+        // Every value first, then the stores, side by side (`Lower::export`
+        // has why).
+        let values: Vec<V> = (0..e.cols).map(|c| s.m.extract(b, loaded, u32::from(c))).collect();
+        for (c, x) in values.into_iter().enumerate() {
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(c as u8), x];
+            s.op(b, store, Attr::NoUnwind, void, 5, &args);
+        }
+    }
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
+/// `container` with a part [`PULL_PART`] of `stride` and the vertex
+/// program's container.
+pub(crate) fn with_pull_part(container: &[u8], stride: u32, vertex: &[u8]) -> Vec<u8> {
+    let mut data = stride.to_le_bytes().to_vec();
+    data.extend_from_slice(vertex);
+    let mut parts = container_parts(container).expect("a container of our own");
+    parts.push((&PULL_PART, &data));
+    crate::emit::container::build(&parts)
+}
+
+/// Part `fourcc` of `container` and the container without it; `None`
+/// without such a part.
+pub(crate) fn take_part(container: &[u8], fourcc: &[u8; 4]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut parts = container_parts(container)?;
+    let at = parts.iter().position(|(f, _)| *f == fourcc)?;
+    let data = parts.remove(at).1.to_vec();
+    Some((data, crate::emit::container::build(&parts)))
+}
+
+/// The parts of a DXBC container, in order.
+fn container_parts(container: &[u8]) -> Option<Vec<(&[u8; 4], &[u8])>> {
+    let word = |at: usize| -> Option<usize> { Some(u32::from_le_bytes(container.get(at..at + 4)?.try_into().ok()?) as usize) };
+    if container.get(..4) != Some(b"DXBC") || word(24) != Some(container.len()) {
+        return None;
+    }
+    (0..word(28)?)
+        .map(|i| {
+            let at = word(32 + 4 * i)?;
+            let size = word(at + 4)?;
+            Some((container.get(at..at + 4)?.try_into().ok()?, container.get(at + 8..at + 8 + size)?))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn mesh_counts_only_include_primitives_a_lane_can_initialize() {
-        use crate::emit::bitcode::Term;
         for (threads, max_primitives, expected) in [(32, 128, 32), (32, 32, 32), (32, 17, 17)] {
             let mut s = Shader::new(false);
             let mesh = Mesh { max_vertices: 128, max_primitives, topology: 2 };

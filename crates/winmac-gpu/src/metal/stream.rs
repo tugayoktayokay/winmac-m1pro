@@ -94,6 +94,8 @@ pub(crate) enum Kind {
     WireResolve = 45,
     /// `WINMAC_RAIN_LAYER`: puts the layer of the raindrops over an upscaled output ([`Stream::rain_resolve`]).
     RainResolve = 48,
+    /// `WINMAC_METAL_MESH_PULL`: the next mesh draw is pulled ([`Stream::pull_args`]).
+    PullArgs = 36,
     /// `WINMAC_CONES_SMOOTH`: smooths the contact darkening right after its pass ([`Stream::smooth_cones`]).
     SmoothCones = 49,
 }
@@ -912,6 +914,25 @@ impl Stream {
         self.push(Kind::Args, &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1]);
     }
 
+    /// `WINMAC_METAL_MESH_PULL`: the next mesh draw runs `compute` with these root arguments before its pass and
+    /// draws from the ring. The bridge puts the draw's record and the ring at bytes `record_at` and `ring_at` of
+    /// the arguments; `stride` is a vertex's bytes in the ring.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pull_args(
+        &mut self, heaps: (Handle, Handle), arguments: &[u8], record_at: u64, ring_at: u64, compute: Handle, stride: u64,
+        threads: [u64; 3],
+    ) {
+        let at = self.keep(arguments);
+        self.patches.push((self.words.len() + 1, at));
+        self.push(
+            Kind::PullArgs,
+            &[
+                0, arguments.len() as u64, heaps.0, heaps.1, record_at, ring_at, compute, stride, threads[0], threads[1],
+                threads[2],
+            ],
+        );
+    }
+
     /// Non-indexed draw: `MTLPrimitiveType`, first vertex, vertices,
     /// instances, first instance.
     pub(crate) fn draw(&mut self, primitive: u64, start: u32, count: u32, instances: u32, base_instance: u32) {
@@ -1249,6 +1270,17 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pulled_draws_arguments_are_patched_at_their_first_operand() {
+        let mut s = Stream::default();
+        s.args(RenderStage::Fragment, (1, 2), &[7; 20]);
+        let from = s.words.len();
+        s.pull_args((1, 2), &[9; 40], 8, 16, 5, 48, [128, 1, 1]);
+        assert_eq!(s.words[from], 36 | 12 << 16, "the header the bridge checks");
+        assert_eq!(s.words[from + 1..], [0, 40, 1, 2, 8, 16, 5, 48, 128, 1, 1]);
+        assert_eq!(s.patches.last(), Some(&(from + 1, s.last_kept)));
+    }
 
     #[test]
     fn argument_copies_clear_only_padding_and_preserve_earlier_blocks() {

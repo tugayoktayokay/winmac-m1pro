@@ -48,6 +48,9 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// The Metal pipeline (`WINMAC_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
+    /// Its pulled form (`WINMAC_METAL_MESH_PULL`), made after `metal` is usable.
+    #[cfg(windows)]
+    pull: OnceLock<Option<super::metal::PullPipeline>>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// Its shader named by `WINMAC_SKIP_PIPELINES`, if one is: it has no
@@ -96,6 +99,8 @@ impl Pending {
             first_wait_frame: AtomicU64::new(u64::MAX),
             made,
             metal: OnceLock::new(),
+            #[cfg(windows)]
+            pull: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
         }
@@ -145,8 +150,23 @@ impl Pending {
             made
         });
         let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+        drop(held);
+        // No draw waits for this one: until it is made they go as mesh draws.
+        #[cfg(windows)]
+        if crate::mac_switches::mesh_pull()
+            && self.pull.get().is_none()
+            && let Some(base) = self.metal.get().and_then(Option::as_ref).filter(|p| p.mesh)
+        {
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::metal::PullPipeline::new(&self.shaders, self.graphics.as_deref(), base)
+            }));
+            if made.is_err() {
+                tracing::error!(shaders = ?self.shaders, "WINMAC_METAL_MESH_PULL: making the pulled form panicked");
+            }
+            let _ = self.pull.set(made.ok().flatten());
+        }
         true
     }
 
@@ -391,6 +411,12 @@ fn wait_compute(waits: &Mutex<(u64, Duration)>, p: &Pending, frame: u64, allowan
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     let _ = ready(p);
     p.metal.get()?.as_ref()
+}
+
+/// The pulled form of a mesh pipeline, if made; never waited for.
+#[cfg(windows)]
+pub(crate) fn ready_pull(p: &Arc<Pending>) -> Option<&super::metal::PullPipeline> {
+    p.pull.get()?.as_ref()
 }
 
 /// Starts making `p` now, without waiting for it.

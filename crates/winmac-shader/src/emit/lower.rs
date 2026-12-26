@@ -41,7 +41,7 @@ mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
-mod mesh;
+pub(crate) mod mesh;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -524,6 +524,8 @@ struct Lower<'a> {
     root_memory: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mac (`Mac::mesh_pull`): `mesh::pull_base`, once made.
+    pull: Option<(V, V, V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: Set<usize>,
     /// Group barriers before these instructions (index = length: at the
@@ -1157,6 +1159,7 @@ impl<'a> Lower<'a> {
                 if db_shader_control & 1 << 16 != 0),
             root_memory,
             flat: None,
+            pull: None,
             no_barrier,
             split_barriers,
             half_outputs: half_outputs(&x.native.io),
@@ -2126,7 +2129,21 @@ impl<'a> Lower<'a> {
                     mesh::renumber_rows(&mut self.s.inputs, keep);
                     mesh::renumber_rows(&mut self.s.outputs, keep);
                 }
-                self.s.finish()
+                // Mac (`Mac::mesh_pull`): a compute program of the mesh
+                // program's thread group, without outputs (its stores went
+                // to the scratch ring); its container carries the vertex
+                // program that reads the ring (`emit::pull_parts`).
+                if self.x.mac.mesh_pull && self.s.mesh.is_some() {
+                    let stride = mesh::pull_layout(&self.s.outputs).1;
+                    let vertex = mesh::pull_vertex(&self.s.outputs);
+                    self.s.mesh = None;
+                    self.s.inputs.clear();
+                    self.s.outputs.clear();
+                    self.s.prims.clear();
+                    mesh::with_pull_part(&self.s.finish(), stride, &vertex)
+                } else {
+                    self.s.finish()
+                }
             },
             user_data,
             samplers: self.samplers,
@@ -11119,6 +11136,11 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        // Mac (`Mac::mesh_pull`): the lane's vertex goes to the scratch ring.
+        let pull = mesh && self.x.mac.mesh_pull;
+        if pull && primitive {
+            return Err("mesh pull: a per-primitive output");
+        }
         let (name, opcode) = match (mesh, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
@@ -11147,6 +11169,8 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
+                // The ring takes the bits.
+                _ if pull => (".i32", x),
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -11162,6 +11186,11 @@ impl<'a> Lower<'a> {
         let thread = (mesh && !ready.is_empty()).then(|| self.mesh_thread());
         // Stable: two stores of one channel keep their order.
         ready.sort_by_key(|&(id, col, ..)| (id, col));
+        if pull {
+            let stores: Vec<(usize, u8, V)> = ready.iter().map(|&(id, col, _, x)| (id, col, x)).collect();
+            self.pull_vertex(&stores);
+            ready.clear();
+        }
         if self.s.pixel && e.target == Target::Color(0)
             && let Some(limit) = self.x.mac.reflection_limit.map(f32::from_bits)
             && (0.0001..=64.0).contains(&limit)
@@ -11222,6 +11251,15 @@ impl<'a> Lower<'a> {
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             args.push(self.s.m.select(c, culled, z, i));
+        }
+        if self.x.mac.mesh_pull {
+            // The indices to the scratch ring, counted from its start (a
+            // culled primitive's are the group's first vertex thrice).
+            let first = self.pull_base().3;
+            let indices = [1, 2, 3].map(|k| self.s.m.bin(c, Bin::Add, first, args[k]));
+            self.pull_indices(indices);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let void = self.s.t.void;
         self.s

@@ -171,6 +171,9 @@ pub(crate) struct MetalTexture {
     ready_since: AtomicU64,
     /// Compute-writable twin for depth/stencil textures written through UAVs.
     twin: OnceLock<Option<DepthTwin>>,
+    /// The frame it was first a depth target in, plus one (0: not yet; `u64::MAX`: with colour targets, for good):
+    /// [`MetalTexture::depth_alone`].
+    depth_use: AtomicU64,
     /// The frame the GPU last wrote it in, as a target or a copy's
     /// destination (`u64::MAX`: never).
     pub(crate) written: AtomicU64,
@@ -2363,6 +2366,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         ready_since: AtomicU64::new(u64::MAX),
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
+        depth_use: AtomicU64::new(0),
         evicted: AtomicBool::new(false),
         reset_orphan: AtomicBool::new(false),
         pool,
@@ -2874,7 +2878,27 @@ pub(crate) fn keep_all_mips(t: &MetalTexture) {
     }
 }
 
+/// [`MetalTexture::depth_alone`] at frame `frame`, over the texture's word.
+fn depth_alone_at(depth_use: &AtomicU64, colours: bool, frame: u64) -> bool {
+    if colours {
+        depth_use.store(u64::MAX, Ordering::Relaxed);
+        return false;
+    }
+    let now = frame + 1;
+    match depth_use.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) | Err(u64::MAX) => false,
+        Err(first) => now >= first + 2,
+    }
+}
+
 impl MetalTexture {
+    /// Notes a pass with this depth target, with colour targets or without, and says whether only passes without
+    /// have used it for two frames (a shadow map). A pulled mesh program's depths are a unit off a mesh program's
+    /// that has invariant positions, so equality tests against the other form fail: such targets have none.
+    pub(crate) fn depth_alone(&self, colours: bool) -> bool {
+        depth_alone_at(&self.depth_use, colours, crate::frame::current())
+    }
+
     /// Out of `TEXTURES`: a kept entry of a view of it is not used again.
     pub(crate) fn is_evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
@@ -3658,6 +3682,7 @@ impl MetalTexture {
                         ready_since: AtomicU64::new(u64::MAX),
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
+                        depth_use: AtomicU64::new(0),
                         evicted: AtomicBool::new(false),
                         reset_orphan: AtomicBool::new(false),
                         pool: None,
@@ -5093,6 +5118,7 @@ mod tests {
             ready_since: AtomicU64::new(u64::MAX),
             twin: OnceLock::new(),
             written: AtomicU64::new(u64::MAX),
+            depth_use: AtomicU64::new(0),
             evicted: AtomicBool::new(false),
             reset_orphan: AtomicBool::new(false),
             pool: None,

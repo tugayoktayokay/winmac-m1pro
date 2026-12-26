@@ -316,6 +316,8 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// `Options::mesh_pull`.
+    pub mesh_pull: bool,
 }
 
 thread_local! {

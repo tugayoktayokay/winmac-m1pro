@@ -53,6 +53,55 @@ static void mtl4_dispatch_clamp_batch(
         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
+// WINMAC_MTL4_HOIST_DRAW_CLAMPS=0: work a pass's draws need done first is encoded for that pass alone.
+static int mtl4_hoist_draws(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_MTL4_HOIST_DRAW_CLAMPS");
+        on = (!e || strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return on;
+}
+
+// How far from `from` (a pass's first command) on the draws' preparation may be encoded before the pass: to the pass's
+// end, and with `hoist` through the passes behind it, up to a command that writes buffers or a barrier that makes a
+// pass's writes visible to later work. With `any_barrier` one that only orders them stops it too: the preparation reads
+// more than indirect arguments.
+static u64 mtl4_prepass_end(const u64 *w, u64 from, u64 words, int hoist, int any_barrier)
+{
+    int in_first = 1, first_saw_barrier = 0;
+    u64 i = from;
+    while (i < words) {
+        u64 k = w[i] & 0xffff, l = (w[i] >> 16) & 0xffff;
+        if (!l || l > words - i) break;
+        int stops = 0;
+        if (k == K_BARRIER) {
+            u64 bf = (l == 2) ? w[i + 1] : (0x0fULL | (0x0fULL << 4) | (1ULL << 8));
+            stops = (bf & 8ULL) && (bf & (16ULL | 128ULL)) && (any_barrier || (bf & (1ULL << 8)));
+        }
+        if (in_first) {
+            if (k == K_END_PASS || k == K_PASS) {
+                if (!hoist || first_saw_barrier) break;
+                in_first = 0;
+            }
+            first_saw_barrier |= stops;
+        } else if (stops || k == K_DISPATCH || k == K_COPY || k == K_FILL || k == K_UPLOAD
+                   || k == K_DOWNLOAD || k == K_COPY_TEXTURE || k == K_CLEAR_UAV
+                   || k == K_BUILD_BOTTOM || k == K_BUILD_TOP || k == K_RT_VIEW
+                   || k == K_RT_COPY || k == K_RT_SIZE || k == K_RT_DECODE
+                   || k == K_RT_POSITIONS || k == K_SYNC_DEPTH || k == K_AMBIENT
+                   || k == K_TEMPORAL_UPSCALE || k == K_SPATIAL_UPSCALE
+                   || k == K_EXPAND_RECTS_INDIRECT || k == K_DRAIN || k == K_RESOLVE
+                   || k == K_CLEAR_RECT || k == K_WIRE_RESOLVE || k == K_RAIN_RESOLVE
+                   || (k == K_INDIRECT && l == 17 && w[i + 1] == 2)) {
+            break;
+        }
+        i += l;
+    }
+    return i;
+}
+
 static int mtl4_pass_has_inpass_split(const u64 *w, u64 from, u64 words)
 {
     int saw_draw = 0;
@@ -246,6 +295,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int has_indirect_draws = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         u64 rt_scratch_bytes = 0, rt_scratch_one = 0;
+        u64 pulls = 0;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (!l || l > a->words - i) break;
@@ -253,6 +303,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
+            } else if (k == K_PULL_ARGS && l == 12) {
+                pulls++;
+                tlab_bytes += (w[i + 2] + 15) & ~15ull;
             } else if (k == K_AMBIENT && l == 10) {
                 tlab_bytes += (w[i + 9] + 31) & ~15ull;
             } else if (k == K_INDIRECT && l == 17) {
@@ -273,17 +326,22 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             i += l;
         }
 
+        // WINMAC_METAL_MESH_PULL: the scratch buffer starts with every pulled draw's record, then their prep jobs.
+        const u64 pull_records_at = 16, pull_jobs_at = pull_records_at + pulls * PULL_RECORD_BYTES;
+        const u64 pull_scratch = (pulls * (PULL_RECORD_BYTES + sizeof(struct pull_job)) + 15) & ~15ull;
+        scratch_bytes += pull_scratch;
+
         // Acquire pooled indirect clamping scratch buffer.
         u64 done_serial = mtl4_safe_done_serial();
         static id<MTLBuffer> m4_scratch_buf[32];
         static u64 m4_scratch_serial[32];
         static int m4_scratch_slot = 0;
         id<MTLBuffer> scratch = nil;
-        u64 scratch_used = 16;
+        u64 scratch_used = 16 + pull_scratch;
         u64 *clamped_at = NULL;
         int scratch_used_slot = -1;
-        if (indirect > 0) {
-            clamped_at = calloc((size_t)indirect, sizeof(u64));
+        if (indirect > 0 || pulls > 0) {
+            if (indirect > 0) clamped_at = calloc((size_t)indirect, sizeof(u64));
             if (scratch_bytes > 16) {
                 u64 want = (scratch_bytes + 65535ull) & ~65535ull;
                 int picked = -1;
@@ -316,6 +374,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 if (scratch) memset(scratch.contents, 0, 16);
             }
+        }
+
+        // Which pulled draws were prepared, by their K_PULL_ARGS' place in the stream; the first `pull_done` are decided.
+        uint8_t *pull_taken = (pulls > 0 && scratch && pull_ring()) ? calloc((size_t)pulls, 1) : NULL;
+        u64 pull_seen = 0, pull_done = 0, pull_jobs = 0;
+        u64 pull_now = 0; // the draw at hand: 0 not pulled, ~0 pulled but not prepared (draws nothing), else its record
+        int pull_ring_bound = 0;
+        if (pulls > 0 && clamped_at) {
+            // The prep reads a pulled draw's own arguments: no clamp for them.
+            struct pull_walk pw = { .w = w, .end = a->words };
+            while (pull_next(&pw))
+                if ((pw.draw[0] & 0xffff) == K_INDIRECT) clamped_at[pw.indirects - 1] = ~0ull;
         }
 
         // Acquire pooled private RT build scratch buffer.
@@ -379,6 +449,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         // Acquire initial command buffer ring slot.
         int slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1));
         if (!mtl4_wait_sem(mtl4_sem[slot], "submit_mtl4")) {
+            free(pull_taken);
             free(clamped_at);
             free(rect_offs);
             a->serial = last_serial;
@@ -482,7 +553,24 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     memset(at_r_bound, 0, sizeof(at_r_bound)); memset(vertex_slots, 0, sizeof(vertex_slots)); \
     has_info = false; \
     cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; \
-    fg_pipe_writes = 0; fg_pipe_rev_z = -1; \
+    fg_pipe_writes = 0; fg_pipe_rev_z = -1; pull_ring_bound = 0; \
+} while (0)
+// Draws `pull_now`: the vertex program's root arguments are the ring's address alone.
+#define M4_DRAW_PULLED() do { \
+    if (pull_now != ~0ull) { \
+        if (!at_r_bound[0]) { [r4 setArgumentTable:at_r0 atStages:MTLRenderStageVertex]; at_r_bound[0] = 1; } \
+        if (!pull_ring_bound) { \
+            uint64_t _ring = pull_ring_buf.gpuAddress; \
+            [at_r0 setAddress:M4_TLAB(&_ring, sizeof(_ring)) atIndex:2]; \
+            cur_rtlab[0] = 0; pull_ring_bound = 1; \
+        } \
+        [r4 drawIndexedPrimitives:MTLPrimitiveTypeTriangle \
+                        indexType:MTLIndexTypeUInt32 \
+                      indexBuffer:pull_ring_buf.gpuAddress \
+                indexBufferLength:pull_ring_buf.length \
+                   indirectBuffer:(scratch.gpuAddress + pull_now + PULL_DRAW_AT)]; \
+    } \
+    pull_now = 0; \
 } while (0)
 #define M4_BLIT_RESET() do { \
     m4_buf_state_reset(&m4_buf_st); m4_tex_state_reset(&m4_tex_st); blit_untracked = 0; \
@@ -1250,6 +1338,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 // Render indirect draws (kinds 0, 1, 3, 4, 5).
                 if (!r4) { ok = 0; break; }
+                if (pull_now) {
+                    if (cur_trail) cur_trail->draws++;
+                    render_dirty = 1; r_draws++;
+                    M4_DRAW_PULLED();
+                    rect_expanded_next = 0;
+                    break;
+                }
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) break;
                 render_dirty = 1;
@@ -1427,16 +1522,85 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         }
                     }
                 }
+                // WINMAC_METAL_MESH_PULL: the mesh programs of this pass's pulled draws, and of those behind it as far as
+                // hoisting goes, run here. The compute encoder waits for the passes before, which may still read the ring's
+                // old contents, and this pass waits for the encoder.
+                if (pull_taken) {
+                    const int hoist = mtl4_hoist_draws();
+                    struct pull_walk pw = {
+                        .w = w, .at = at + len, .end = mtl4_prepass_end(w, at + len, a->words, 0, 1), .seen = pull_seen,
+                    };
+                    int due = 0;
+                    while (!due && pull_next(&pw)) due = pw.seen > pull_done;
+                    if (due || (hoist && ce4 && pull_done < pulls)) {
+                        const u64 pull_end = mtl4_prepass_end(w, at + len, a->words, hoist, 1), first = pull_done;
+                        struct pull_job *jobs = (struct pull_job *)((uint8_t *)scratch.contents + pull_jobs_at) + pull_jobs;
+                        const u64 *p;
+                        u64 n = 0;
+                        pw = (struct pull_walk){ .w = w, .at = at + len, .end = pull_end, .seen = pull_seen };
+                        while ((p = pull_next(&pw))) {
+                            u64 i = pw.seen - 1;
+                            if (i < first) continue;
+                            if (pull_job_for(p, pw.draw, pull_records_at + i * PULL_RECORD_BYTES, &jobs[n])) {
+                                pull_taken[i] = 1;
+                                n++;
+                            } else {
+                                pull_untaken++;
+                            }
+                        }
+                        if (pw.seen > pull_done) pull_done = pw.seen;
+                        if (n > 0) {
+                            M4_PREP_DISPATCH();
+                            if (!ok) break;
+                            if (ce4_stages_dirty & MTLStageDispatch) {
+                                [ce4 barrierAfterEncoderStages:MTLStageDispatch
+                                           beforeEncoderStages:MTLStageDispatch
+                                             visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
+                            }
+                            struct pull_params prm = { (uint32_t)n, (uint32_t)pull_ring_buf.length };
+                            [ce4 setComputePipelineState:pull_prep_pipeline];
+                            [at_c setAddress:scratch.gpuAddress + pull_jobs_at + pull_jobs * sizeof(struct pull_job) atIndex:0];
+                            [at_c setAddress:scratch.gpuAddress atIndex:1];
+                            [at_c setAddress:pull_head_buf.gpuAddress atIndex:2];
+                            [at_c setAddress:M4_TLAB(&prm, sizeof(prm)) atIndex:3];
+                            [ce4 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            pull_jobs += n;
+                            // The group counts are read by the command processor: a new encoder, as after a batch of clamps.
+                            M4_END_CE4();
+                            M4_PREP_DISPATCH();
+                            if (!ok) break;
+                            u64 pipe = 0, heaps[2] = {0};
+                            uint8_t args[PULL_ARGS_MOST];
+                            pw = (struct pull_walk){ .w = w, .at = at + len, .end = pull_end, .seen = pull_seen };
+                            while ((p = pull_next(&pw))) {
+                                u64 i = pw.seen - 1;
+                                if (i < first || !pull_taken[i]) continue;
+                                uint64_t record = scratch.gpuAddress + pull_records_at + i * PULL_RECORD_BYTES;
+                                if (pipe != p[6]) { [ce4 setComputePipelineState:OBJ(p[6])]; pipe = p[6]; }
+                                for (int s = 0; s < 2; s++) {
+                                    if (!p[2 + s] || heaps[s] == p[2 + s]) continue;
+                                    [at_c setAddress:((id<MTLBuffer>)OBJ(p[2 + s])).gpuAddress atIndex:(NSUInteger)s];
+                                    heaps[s] = p[2 + s];
+                                }
+                                pull_fill_args(args, p, record, pull_ring_buf.gpuAddress);
+                                [at_c setAddress:M4_TLAB(args, p[1]) atIndex:2];
+                                [ce4 dispatchThreadgroupsWithIndirectBuffer:(record + PULL_GROUPS_AT)
+                                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)p[8], (NSUInteger)p[9], (NSUInteger)p[10])];
+                                if (cur_trail) { cur_trail->dispatches++; mtl4_trail_add_pipe(cur_trail, p[6]); }
+                                M4_GT_OWNED(p[6]);
+                            }
+                            ce4_stages_dirty |= MTLStageDispatch;
+                            M4_RESET_C();
+                        }
+                        pull_report();
+                    }
+                }
                 // Pre-pass batched indirect draw clamping & rectangle expansion.
                 // When WINMAC_MTL4_HOIST_DRAW_CLAMPS=1 (default), hoist indirect draw clamps
                 // across consecutive render passes with no intervening buffer writers so back-to-back
                 // render passes stay TBDR-pipelined without compute encoder interruptions.
                 if (has_indirect_draws && clamped_at && scratch) {
-                    static int hoist_draws = -1;
-                    if (hoist_draws < 0) {
-                        const char *e = getenv("WINMAC_MTL4_HOIST_DRAW_CLAMPS");
-                        hoist_draws = (!e || strcmp(e, "0") != 0) ? 1 : 0;
-                    }
+                    const int hoist_draws = mtl4_hoist_draws();
                     // Scan current pass first; only hoist into subsequent passes if this pass has
                     // unclamped indirect draws or ce4 is already open.
                     u64 pass0_jobs = 0;
@@ -1451,46 +1615,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                     u64 n_jobs = 0, scan_end = at + len;
                     if (pass0_jobs > 0 || (hoist_draws && ce4 != nil)) {
-                        int in_first = 1, first_saw_barrier = 0;
-                        for (u64 i = at + len, k = indirect_seen; i < a->words;) {
+                        scan_end = mtl4_prepass_end(w, at + len, a->words, hoist_draws, 0);
+                        for (u64 i = at + len, k = indirect_seen; i < scan_end;) {
                             u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
-                            if (l == 0 || l > a->words - i) break;
-                            if (in_first) {
-                                if (kk == K_END_PASS || kk == K_PASS) {
-                                    if (!hoist_draws || first_saw_barrier) { scan_end = i; break; }
-                                    in_first = 0;
-                                    if (kk == K_END_PASS) { i += l; scan_end = i; continue; }
-                                } else if (kk == K_BARRIER) {
-                                    u64 bf = (l == 2) ? w[i + 1] : (0x0fULL | (0x0fULL << 4) | (1ULL << 8));
-                                    if ((bf & 8ULL) && (bf & (16ULL | 128ULL)) && (bf & (1ULL << 8)))
-                                        first_saw_barrier = 1;
-                                }
-                            } else {
-                                if (kk == K_DISPATCH || kk == K_COPY || kk == K_FILL || kk == K_UPLOAD
-                                    || kk == K_DOWNLOAD || kk == K_COPY_TEXTURE || kk == K_CLEAR_UAV
-                                    || kk == K_BUILD_BOTTOM || kk == K_BUILD_TOP || kk == K_RT_VIEW
-                                    || kk == K_RT_COPY || kk == K_RT_SIZE || kk == K_RT_DECODE
-                                    || kk == K_RT_POSITIONS || kk == K_SYNC_DEPTH || kk == K_AMBIENT
-                                    || kk == K_TEMPORAL_UPSCALE || kk == K_SPATIAL_UPSCALE
-                                    || kk == K_EXPAND_RECTS_INDIRECT || kk == K_DRAIN || kk == K_RESOLVE
-                                    || kk == K_CLEAR_RECT || kk == K_WIRE_RESOLVE || kk == K_RAIN_RESOLVE) {
-                                    break;
-                                }
-                                if (kk == K_BARRIER) {
-                                    u64 bf = (l == 2) ? w[i + 1] : (0x0fULL | (0x0fULL << 4) | (1ULL << 8));
-                                    if ((bf & 8ULL) && (bf & (16ULL | 128ULL)) && (bf & (1ULL << 8))) break;
-                                }
-                            }
                             if (kk == K_INDIRECT && l == 17) {
-                                if (w[i + 1] == 2) {
-                                    if (!in_first) break;
-                                } else if (!clamped_at[k] && w[i + 5] && w[i + 2]) {
-                                    n_jobs++;
-                                }
+                                if (w[i + 1] != 2 && !clamped_at[k] && w[i + 5] && w[i + 2]) n_jobs++;
                                 k++;
                             }
                             i += l;
-                            scan_end = i;
                         }
                     }
                     if (n_jobs > 0) {
@@ -1689,6 +1821,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_RENDER_PIPELINE:
                 if (len != 3 || !r4) { ok = 0; break; }
                 if (cur_trail) mtl4_trail_add_pipe(cur_trail, o[0]);
+                pull_now = 0;
                 fp_rp = o[0];
                 if (cur_rpipe != o[0]) { [r4 setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
                 if (cur_rdstate != o[1]) {
@@ -1759,6 +1892,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [r4 setStencilFrontReferenceValue:(uint32_t)o[0] backReferenceValue:(uint32_t)o[1]];
                 }
                 break;
+            case K_PULL_ARGS:
+                if (len != 12 || !r4) { ok = 0; break; }
+                pull_now = pull_taken && pull_taken[pull_seen] ? pull_records_at + pull_seen * PULL_RECORD_BYTES : ~0ull;
+                pull_seen++;
+                break;
             case K_ARGS: {
                 if (len != 6 || !r4) { ok = 0; break; }
                 u64 stage = o[0];
@@ -1787,6 +1925,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 uint64_t addr = M4_TLAB(bytes, o[2]);
                 [tbl setAddress:addr atIndex:2];
+                if (stage == 0) pull_ring_bound = 0;
                 if (reuse_args && o[2] <= 256 && addr >= tlab_gpu && addr < tlab_gpu + tlab_cap) {
                     render_args[stage] = (struct bound_args){ tlab_ptr + (addr - tlab_gpu), o[2] };
                     cur_rtlab[stage] = 1;
@@ -1861,6 +2000,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (cur_trail) cur_trail->draws++;
                 render_dirty = 1; r_draws++;
                 FP_COUNT(fp_rp); FP_ADD(fp_rp, o[0] * o[1] * o[2]);
+                if (pull_now) { M4_DRAW_PULLED(); break; }
                 M4_MESH_DIRTY_WAR(0);
                 [r4 drawMeshThreadgroups:MTLSizeMake((NSUInteger)o[0], (NSUInteger)o[1], (NSUInteger)o[2])
              threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -3447,6 +3587,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         M4_END_CE4();
         M4_END_R4();
+        free(pull_taken);
         free(clamped_at);
         free(rect_offs);
 
@@ -3536,6 +3677,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #undef M4_GT_PRE
 #undef M4_RESET_C
 #undef M4_RESET_R
+#undef M4_DRAW_PULLED
 #undef M4_BLIT_RESET
 #undef M4_END_R4
 #undef M4_END_CE4

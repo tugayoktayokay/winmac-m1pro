@@ -784,6 +784,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // The compute form of a mesh program, with its vertex program (`mesh_pull`).
+    let key = if options.mesh_pull {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -893,6 +902,8 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
+        // Asked for by `crate::pipeline::translate_pull` alone.
+        mesh_pull: false,
     }
 }
 
@@ -1623,6 +1634,13 @@ mod tests {
         let on = winmac_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(winmac_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    #[test]
+    fn the_cache_keys_on_mesh_pull() {
+        let off = winmac_shader::emit::Options::default();
+        let on = winmac_shader::emit::Options { mesh_pull: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
     }
 
     #[test]

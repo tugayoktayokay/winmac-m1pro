@@ -38,6 +38,27 @@ pub(crate) fn rain_layer() -> bool {
     })
 }
 
+/// `WINMAC_METAL_MESH_PULL=1` (off unless set): mesh draws whose program can run as a compute program do, before
+/// their pass, and an indexed draw takes the vertices from a ring (`crate::pipeline::metal::PullPipeline`; after
+/// ZverDVD, GPL-3.0). Only the bridge's Metal 4 path knows the command, so it needs `WINMAC_METAL4_CMD=1`.
+pub(crate) fn mesh_pull() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = mesh_pull_from(
+            std::env::var("WINMAC_METAL_MESH_PULL").ok().as_deref(),
+            std::env::var("WINMAC_METAL4_CMD").ok().as_deref(),
+        ) && crate::metal::on();
+        if on {
+            tracing::info!("WINMAC_METAL_MESH_PULL=1: mesh programs run as compute programs before their pass");
+        }
+        on
+    })
+}
+
+fn mesh_pull_from(pull: Option<&str>, metal4: Option<&str>) -> bool {
+    setting(pull, false) && metal4 == Some("1")
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`winmac_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default

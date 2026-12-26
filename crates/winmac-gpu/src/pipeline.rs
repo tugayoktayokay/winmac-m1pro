@@ -268,7 +268,12 @@ impl Shader {
                                 && winmac_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
                     });
-                    if !keep && !metal::keep_glass_source(self) {
+                    // `translate_pull` translates it again.
+                    let pull = crate::mac_switches::mesh_pull()
+                        && self.stage == "mesh"
+                        && self.spilled.get().is_none()
+                        && done.0.as_ref().is_ok_and(|t| winmac_shader::emit::mesh_pullable(&t.host.dxil));
+                    if !keep && !pull && !metal::keep_glass_source(self) {
                         *container = Vec::new();
                     }
                     done
@@ -694,6 +699,82 @@ impl Shader {
             options: self.options,
         })
     }
+
+    /// The console container, from memory or its spilled file; empty if neither has it.
+    #[cfg(windows)]
+    fn console_container(&self) -> Vec<u8> {
+        let kept = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match (self.spilled.get(), SPILL_DIR.get()) {
+            (Some(full), Some(dir)) if kept.is_empty() => crate::read_file(&spill_path(dir, full)).unwrap_or_default(),
+            _ => kept,
+        }
+    }
+}
+
+/// `WINMAC_METAL_MESH_PULL`: a mesh program's compute form, and the vertex program that reads what it writes.
+#[cfg(windows)]
+pub(crate) struct Pulled {
+    pub(crate) compute: Arc<Shader>,
+    /// A DXIL container without its root signature.
+    pub(crate) vertex: Vec<u8>,
+    /// A vertex's bytes in the ring.
+    pub(crate) stride: u32,
+}
+
+/// Mesh program `ms` as a compute and a vertex program, made once; `None` if it has no such form.
+#[cfg(windows)]
+pub(crate) fn translate_pull(ms: &Shader) -> Option<Arc<Pulled>> {
+    type Made = std::collections::HashMap<[u8; 32], Option<Arc<Pulled>>>;
+    static MADE: Mutex<Option<Made>> = Mutex::new(None);
+    if !winmac_shader::emit::mesh_pullable(&ms.translated()?.host.dxil) {
+        return None;
+    }
+    if let Some(p) = MADE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&ms.full_hash)) {
+        return p.clone();
+    }
+    let make = || -> Result<Pulled, String> {
+        let container = ms.console_container();
+        if container.is_empty() {
+            return Err("its container is gone".into());
+        }
+        let mut options = ms
+            .options
+            .or_else(|| lighting_options(ms.stage, &ms.hash))
+            .unwrap_or_else(crate::shader_cache::runtime_options);
+        options.mesh_pull = true;
+        let mut host = crate::shader_cache::host_shader_with(&container, options).0?;
+        let (stride, vertex, compute) = winmac_shader::emit::pull_parts(&host.dxil).ok_or("translated without a vertex program")?;
+        host.dxil = compute;
+        Ok(Pulled { compute: ms.with_translation(with_resources(&container, host)?), vertex, stride })
+    };
+    let made = make()
+        .inspect_err(|e| tracing::info!(hash = %ms.hash, error = %e, "WINMAC_METAL_MESH_PULL: drawn as a mesh program"))
+        .ok()
+        .map(Arc::new);
+    MADE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(ms.full_hash, made.clone());
+    made
+}
+
+/// Whether the converter gives mesh programs invariant positions (flag 16 of the bridge's `ir_compat_flags`, on
+/// unless `WINMAC_METAL_IR_FLAGS` leaves it out), which a pulled program's depths do not match to the last bit.
+#[cfg(windows)]
+pub(crate) fn pull_invariant() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| invariant_flags(std::env::var("WINMAC_METAL_IR_FLAGS").ok().as_deref()))
+}
+
+/// [`pull_invariant`] for the switch's value, read as the bridge's `strtoul(.., 0)` does.
+#[cfg(windows)]
+fn invariant_flags(value: Option<&str>) -> bool {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return true };
+    let mask = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+    } else if v.len() > 1 && v.starts_with('0') {
+        u32::from_str_radix(v, 8)
+    } else {
+        v.parse()
+    };
+    mask.map_or(true, |m| m & 16 != 0)
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (if any)
@@ -879,6 +960,15 @@ pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline>
         return None;
     }
     make::ready_metal(&pipeline(this).host)
+}
+
+/// The pulled form of a title mesh pipeline (`WINMAC_METAL_MESH_PULL`), if it has one and it is made.
+#[cfg(windows)]
+pub(crate) fn metal_pull<'a>(this: This) -> Option<&'a metal::PullPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::ready_pull(&pipeline(this).host)
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs

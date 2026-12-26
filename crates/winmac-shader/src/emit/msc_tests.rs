@@ -13,7 +13,7 @@
 //! the check is that the converter reads back what the emitter wrote.
 
 use winmac_metal_host::msc::{self, Converted};
-use winmac_metal_proto::{RootParam, STAGE_COMPUTE, STAGE_MESH};
+use winmac_metal_proto::{RootParam, STAGE_COMPUTE, STAGE_MESH, STAGE_VERTEX};
 
 /// The flags the game converts its graphics stages with
 /// (`native_metal::send_stage`).
@@ -126,6 +126,50 @@ fn the_converter_takes_the_typed_gap_programs() {
         )
         .unwrap_or_else(|e| panic!("typed {typed}, size {size}: {e}"));
         assert_eq!(made.threads, Some([32, 1, 1]), "typed {typed}, size {size}");
+    }
+}
+
+/// The converter takes a mesh program's compute form (`Options::mesh_pull`)
+/// with the draw's record as a root SRV and the scratch ring as a root UAV,
+/// reflecting the mesh program's thread group, and its vertex program with
+/// the ring as a root SRV. With `WINMAC_DXIL_OUT=<folder>` the metallibs are
+/// written there.
+#[test]
+fn the_converter_takes_a_pulled_mesh_program_and_its_vertex_program() {
+    use super::tests::{TRIANGLE, half_output_mesh_with, triangle_mesh_with};
+    let options = super::Options { mesh_pull: true, ..Default::default() };
+    let param = |kind, slot: u8| RootParam {
+        kind,
+        register: u32::from(slot),
+        space: super::ROOT_CBV_SPACE,
+        value: 2, // D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        visibility: 0,
+    };
+    let programs = [
+        ("pull", triangle_mesh_with(TRIANGLE, 128, options).unwrap(), 128, 16),
+        ("pull_attr", half_output_mesh_with(options).unwrap(), 32, 32),
+    ];
+    for (name, pulled, threads, bytes) in programs {
+        let (stride, vertex, compute) = super::pull_parts(&pulled.dxil).unwrap();
+        assert_eq!(stride, bytes, "{name}");
+        if !installed() {
+            return;
+        }
+        let params = [param(RootParam::SRV, super::PULL_RECORD), param(RootParam::UAV, super::PULL_RING)];
+        let cs = msc::convert(&compute, STAGE_COMPUTE, 0xc00, params.into_iter(), &[], &[], false)
+            .unwrap_or_else(|e| panic!("{name}: the compute form: {e}"));
+        assert_eq!(cs.threads, Some([threads, 1, 1]), "{name}");
+        assert!(!cs.metallib.is_empty(), "{name}: no metallib");
+        let params = [param(RootParam::SRV, super::PULL_RING)];
+        let vs = msc::convert(&vertex, STAGE_VERTEX, GRAPHICS_FLAGS, params.into_iter(), &[], &[], false)
+            .unwrap_or_else(|e| panic!("{name}: the vertex program: {e}"));
+        assert!(!vs.metallib.is_empty(), "{name}: no vertex metallib");
+        if let Some(dir) = std::env::var_os("WINMAC_DXIL_OUT") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(format!("{name}_cs.metallib")), &cs.metallib).unwrap();
+            std::fs::write(dir.join(format!("{name}_vs.metallib")), &vs.metallib).unwrap();
+        }
     }
 }
 

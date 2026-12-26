@@ -4400,6 +4400,9 @@ enum {
                       // a console input format decoded for the build that follows (rt_decode)
     K_RT_COPY = 34, // structure to, structure from, compact (0: a clone of the same size; 1: copied and compacted): Stage 3's copies
     K_RT_SIZE = 35, // structure, buffer, offset: the structure's compacted size as a dword into the buffer, once it is built
+    K_PULL_ARGS = 36, // WINMAC_METAL_MESH_PULL (mesh-pull.h), Metal 4 only: the next mesh draw is pulled. Its compute form's root
+                      // arguments, bytes, resource heap, sampler heap, the bytes of the arguments its record's address and the
+                      // ring's go at, compute pipeline, a vertex's bytes, threads x y z
     K_RT_POSITIONS = 33, // the pool's buffer, a copy's offset in it, the bytes of its header, the geometry's first triangle
                          // in the copy, its vertices, the buffer unmapped title memory resolves to (0: none), then the
                          // geometry's 13 words as the build has them (rt_bottom): its triangles' positions into the copy
@@ -6182,6 +6185,7 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
 
 #include "mtl4-cmd-state.h"
 #include "mtl4-fx.h"
+#include "mesh-pull.h"
 #include "mtl4-cmd-submit.h"
 #include "arm64-wine.h"
 

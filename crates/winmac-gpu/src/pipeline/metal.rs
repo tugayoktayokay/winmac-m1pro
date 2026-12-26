@@ -105,6 +105,143 @@ pub(crate) struct MetalPipeline {
     pub(crate) heap_only_rtas: bool,
 }
 
+/// `WINMAC_METAL_MESH_PULL`: a mesh pipeline's pulled form. Its mesh program runs as a compute program before the
+/// pass and writes vertices and indices into a ring of the bridge's; an indexed draw reads them back.
+/// After ZverDVD's `victory-gpu` (GPL-3.0).
+#[cfg(windows)]
+pub(crate) struct PullPipeline {
+    /// The compute form, bound through its own layout with the draw's (graphics) roots.
+    pub(crate) compute: MetalPipeline,
+    /// The vertex program with the title's pixel program.
+    pub(crate) render: Handle,
+    /// The bytes of the compute form's root arguments the draw's record and the ring go at.
+    pub(crate) record_at: u64,
+    pub(crate) ring_at: u64,
+    /// A vertex's bytes in the ring.
+    pub(crate) stride: u64,
+}
+
+#[cfg(windows)]
+impl Drop for PullPipeline {
+    fn drop(&mut self) {
+        crate::metal::memory::bury(self.render);
+    }
+}
+
+/// The byte of each of `params` in root arguments: root constants packed, addresses aligned to 8.
+#[cfg(windows)]
+fn argument_bytes(params: &[winmac_shader::emit::root::Param]) -> Vec<u64> {
+    let mut off = 0u64;
+    params
+        .iter()
+        .map(|p| match p.kind {
+            winmac_shader::emit::root::ParamKind::Constants { dwords } => {
+                let at = off;
+                off += u64::from(dwords) * 4;
+                at
+            }
+            _ => {
+                let at = off.next_multiple_of(8);
+                off = at + 8;
+                at
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+impl PullPipeline {
+    /// The pulled form of `base`, made from `shaders` and `g`; `None` where it has none and is drawn as before.
+    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, base: &MetalPipeline) -> Option<PullPipeline> {
+        use winmac_shader::emit::root::{Param, ParamKind, RootLayout};
+        use winmac_shader::emit::{PULL_RECORD, PULL_RING, ROOT_CBV_SPACE};
+        let m = crate::metal::metal()?;
+        let ms = shaders.iter().find(|s| s.stage == "mesh")?;
+        // A program linked with its pixel program, or replaced, has another interface.
+        if !base.mesh || base.geometry.is_some() || !Arc::ptr_eq(&base.stages[0].0, ms) {
+            return None;
+        }
+        let pulled = super::translate_pull(ms)?;
+        let refused = |what: &str, error: String| {
+            if !crate::metal::not_cached() {
+                tracing::warn!(%error, ?shaders, "WINMAC_METAL_MESH_PULL: {what} refused; drawn as a mesh program");
+            }
+        };
+        let (mut targets, ..) = graphics(g?).ok()?;
+        targets.topology = 3;
+
+        let host = &pulled.compute.translated()?.host;
+        let layout = layout(&[(host, Visibility::All)], true, true);
+        let bytes = argument_bytes(&layout.root.params);
+        let at = |views: &[(u8, u32)], slot: u8| views.iter().find(|v| v.0 == slot).map(|v| bytes[v.1 as usize]);
+        let (Some(record_at), Some(ring_at)) =
+            (at(&layout.stages[0].root_srvs, PULL_RECORD), at(&layout.stages[0].root_uavs, PULL_RING))
+        else {
+            refused("a compute form without its record or ring", String::new());
+            return None;
+        };
+        let root = layout.root.for_stage(Visibility::All);
+        let container = with_root_signature(&host.dxil, &root.serialize())
+            .map_err(|e| refused("the compute form's root signature", e.to_string()))
+            .ok()?;
+        let vertex_root = RootLayout {
+            params: vec![Param {
+                kind: ParamKind::Srv,
+                register: u32::from(PULL_RING),
+                space: ROOT_CBV_SPACE,
+                visibility: Visibility::Vertex,
+            }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(false),
+        };
+        let vertex = with_root_signature(&pulled.vertex, &vertex_root.serialize())
+            .map_err(|e| refused("the vertex program's root signature", e.to_string()))
+            .ok()?;
+        let fragment = match base.stages.get(1) {
+            Some((ps, _)) => Some(
+                with_root_signature(&ps.translated()?.host.dxil, &base.layout.root.for_stage(Visibility::Pixel).serialize())
+                    .map_err(|e| refused("the pixel program's root signature", e.to_string()))
+                    .ok()?,
+            ),
+            None => None,
+        };
+        let static_samplers =
+            vec![if root.samplers.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&root.samplers).unwrap_or(0) }];
+        let made = m.compute_pipeline(&container).map_err(|e| refused("the compute form", e.to_string())).ok()?;
+        // Owns the compute pipeline from here on, also where the render pipeline is refused.
+        let compute = MetalPipeline {
+            compute: true,
+            mesh: false,
+            handle: made.handle,
+            threads: made.threads,
+            depth: 0,
+            raster: Raster::default(),
+            layout,
+            stages: vec![(pulled.compute.clone(), Visibility::All)],
+            geometry: None,
+            grid_plain: None,
+            vertex_slots: 0,
+            rect_inputs: Vec::new(),
+            static_samplers,
+            variant_src: None,
+            variants: Default::default(),
+            barrier_after: false,
+            writes: true,
+            overlay_src: Default::default(),
+            overlay: Default::default(),
+            drops: Default::default(),
+            heap_ray_queries: false,
+            heap_only_rtas: false,
+        };
+        let render = m
+            .render_pipeline(Program::Vertex(&vertex), fragment.as_deref(), &targets, &[])
+            .map_err(|e| refused("the vertex program", e.to_string()))
+            .ok()?
+            .handle;
+        Some(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride) })
+    }
+}
+
 /// A wire pipeline's first program (a container with its root signature), made again with the bridge's
 /// coverage fragment program (`crate::metal::wire_overlay`).
 #[cfg_attr(not(windows), allow(dead_code))]
