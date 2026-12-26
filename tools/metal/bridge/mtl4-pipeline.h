@@ -1033,6 +1033,13 @@ static NSUInteger archive_write_batch(int kind, NSArray<archive_add_block> *adds
         [requeue addObjectsFromArray:adds];
         return 0;
     }
+    // A pipeline that shares a program with those already saved in a shard can fail that shard's next save
+    // ("expecting 'fragment' stage in pipeline no. ...", found by ZverDVD). The adds are not at fault: they go
+    // whole to a new shard, or every half would be packed with the same tail and fail again.
+    if (append_idx >= 0) {
+        atomic_store(&tail_shard_idx[kind], -1);
+        return archive_write_batch(kind, adds, retry_alone, requeue, transient);
+    }
     if (adds.count == 1) {
         if (retry_alone) return archive_write_batch(kind, adds, 0, requeue, transient);
         atomic_fetch_add(&archive_dropped, 1);

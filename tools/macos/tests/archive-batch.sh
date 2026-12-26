@@ -135,6 +135,33 @@ int main(int argc, char **argv)
             return 0;
         }
 
+        // A failed append leaves the tail shard as it was and moves all its adds to one new shard.
+        if (strcmp(mode, "m3_append_fail") == 0) {
+            init_cache(cache_dir, YES);
+            assert(atomic_load(&tail_shard_idx[ARCHIVE_KIND_COMPUTE]) == 0);
+            NSString *shard0 = archive_shard_path(ARCHIVE_KIND_COMPUTE, 0);
+            NSString *shard1 = archive_shard_path(ARCHIVE_KIND_COMPUTE, 1);
+            NSData *before = [NSData dataWithContentsOfFile:shard0];
+            archive_fail_next_save = 1;
+            for (NSString *name in @[@"basic", @"basic2"]) {
+                MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+                d.computeFunction = [lib newFunctionWithName:name];
+                enqueue_archive_add(ARCHIVE_KIND_COMPUTE, ^(id<MTLBinaryArchive> a, NSString *p) {
+                    (void)p;
+                    [a addComputePipelineFunctionsWithDescriptor:d error:nil];
+                });
+            }
+            flush_all_archives();
+            assert(atomic_load(&archive_save_failures) == 1);
+            assert(atomic_load(&archive_shards_written) == 1);
+            assert(atomic_load(&archive_saved) == 2);
+            assert(atomic_load(&archive_dropped) == 0);
+            assert(atomic_load(&tail_shard_idx[ARCHIVE_KIND_COMPUTE]) == 1);
+            assert([before isEqualToData:[NSData dataWithContentsOfFile:shard0]]);
+            assert(file_size_bytes(shard1) > 0);
+            return 0;
+        }
+
         if (strcmp(mode, "m3_preserve") == 0) {
             init_cache(cache_dir, YES);
             const char *asked = getenv("WINMAC_METAL_MTL4_COMPILER");
@@ -202,6 +229,7 @@ clang -fobjc-arc -DWINMAC_HAVE_MTL4=1 -iquote tools/metal/bridge \
 
 WINMAC_METAL_MTL4_COMPILER=0 "$tmp/check" m3 "$tmp" "$REPO"
 WINMAC_METAL_MTL4_COMPILER=0 "$tmp/check" m3_append "$tmp" "$REPO"
+WINMAC_METAL_MTL4_COMPILER=0 "$tmp/check" m3_append_fail "$tmp" "$REPO"
 WINMAC_PREBUILD=1 WINMAC_PREWARM=auto "$tmp/check" m3_preserve "$tmp" "$REPO"
 WINMAC_METAL_MTL4_COMPILER=0 WINMAC_PREBUILD=1 WINMAC_PREWARM=auto "$tmp/check" m3_preserve "$tmp" "$REPO"
 WINMAC_PREBUILD=1 WINMAC_PREWARM=pipelines "$tmp/check" m4_write "$tmp" "$REPO"
