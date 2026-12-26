@@ -84,7 +84,7 @@ d WINMAC_SHADER_OPT 64;           d WINMAC_AMBIENT_FLOOR 0.22
 d WINMAC_AMBIENT_SETTLE 800,12
 d WINMAC_PLACED_TWIN 1;           d WINMAC_AMBIENT_REFLECT_FLOOR 0.15
 d WINMAC_SKIP_PIPELINES '';      d WINMAC_HALVES_WHOLE_WAVE 1
-d WINMAC_ALPHA_LIGHT 0;          d WINMAC_RAY_SKIP activate,shadow
+d WINMAC_ALPHA_LIGHT 0;          d WINMAC_RAY_SKIP activate,shadow,resolve
 d WINMAC_NULL_PAGE 1
 d WINMAC_METAL_BC_CASTS 1
 d WINMAC_DSTORAGE_ORDER 1
@@ -280,9 +280,18 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Let MetalFX compute per-frame exposure from the HDR scene so bright noon skies do not clip and daytime shade keeps
   # its contrast (safe now that ambient_keep and ambient_hold sanitize outlier radiance spikes). 0 restores fixed 1.0.
   d WINMAC_METALFX_AUTO_EXPOSURE 1
+  # Apple's GPU family of this Mac (the probe tools/macos/metal-bridge.sh builds): 7 and 8 are M1 and M2.
+  fg_family=0
+  for fg_dir in metal metal-arm64; do
+    fg_family=$("$(dirname "$0")/../../target/$fg_dir/gpu-family" 2> /dev/null) && break
+    fg_family=0
+  done
   # MetalFX frame interpolation: a frame made between every two the title presents, from the temporal upscale's depth and
   # motion vectors (macOS 26 or later; needs WINMAC_FIDELITYFX_METALFX=temporal). A fast pan shows streaks at the edge of
   # made frames, and the real frame is shown half a frame later. 0 turns it off.
+  # On Apple family 7 and 8 (M1 and M2) it stays on by default: measured on an M1 Pro (MacBookPro18,1), 1920x1080 at
+  # 44%, RAYS=0, 26 Dec 2026, the street gave 10 to 12 rendered frames a second at gpu_ms 63 to 73 with it off and 12
+  # to 15 at gpu_ms 65 to 81 with it on, so it costs little where the frame is GPU-bound and doubles what is shown.
   # Only a caller-supplied switch takes precedence over settings.ini.
   export WINMAC_METALFX_FG_EXPLICIT="${WINMAC_METALFX_FG:+1}"
   d WINMAC_METALFX_FG 1
@@ -322,12 +331,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Spacing is on by default only on Apple family 10, where it was measured with projection. On an M4 Max (family 9,
   # MetalFX interpolation, #250) it held pacing at 50 ms / 20 fps for a whole session with 34.9 ms frames otherwise;
   # other GPUs keep it off unless WINMAC_METALFX_FG_SPACING=1 is set.
-  # tools/macos/setup-arm64.sh alone makes no target/metal, only the ARM64 bridge's folder: the same program is in there.
-  fg_family=0
-  for fg_dir in metal metal-arm64; do
-    fg_family=$("$(dirname "$0")/../../target/$fg_dir/gpu-family" 2> /dev/null) && break
-    fg_family=0
-  done
+  # tools/macos/setup-arm64.sh alone makes no target/metal, only the ARM64 bridge's folder: the same program is in there
+  # (fg_family is read above, before the frame generation default).
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
   # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple
   # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a
